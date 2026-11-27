@@ -1,0 +1,22 @@
+# Secretos y entorno local (NUNCA subir a GitHub)
+backend/.env
+.env
+
+# Entornos virtuales y caché Python
+backend/.venv/
+**/__pycache__/
+*.py[cod]
+
+# Base de datos SQLite local
+backend/*.db
+*.db
+
+# Frontend dependencias y builds locales
+frontend/node_modules/
+frontend/dist/
+frontend/.angular/
+
+# Sistema y editores
+.DS_Store
+Thumbs.db
+.vscode/

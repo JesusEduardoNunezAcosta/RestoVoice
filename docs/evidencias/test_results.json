@@ -1,0 +1,82 @@
+{
+  "prueba1_orden": {
+    "id": 9,
+    "folio": "ORD-107",
+    "tipo": "recoger",
+    "mesa_id": null,
+    "mesa_numero": null,
+    "cliente_nombre": "Carlos",
+    "telefono": "+52 55 4821 9034",
+    "direccion_entrega": null,
+    "metodo_pago": "pendiente",
+    "subtotal": 505.0,
+    "impuestos": 80.8,
+    "total": 585.8,
+    "iva_incluido": false,
+    "estado": "pendiente",
+    "pagada": false,
+    "origen": "voz_ia",
+    "whatsapp_enviado": true,
+    "created_at": "2026-11-26T20:12:29.367470",
+    "detalles": [
+      {
+        "id": 23,
+        "producto_id": 8,
+        "producto_nombre": "Hamburguesa Brasa Clásica",
+        "cantidad": 2,
+        "precio_unitario": 195.0,
+        "notas": "sin cebolla, término medio",
+        "subtotal": 390.0
+      },
+      {
+        "id": 24,
+        "producto_id": 3,
+        "producto_nombre": "Papas Gajo Trufadas",
+        "cantidad": 1,
+        "precio_unitario": 115.0,
+        "notas": null,
+        "subtotal": 115.0
+      }
+    ]
+  },
+  "prueba2_http_status": 400,
+  "prueba2_http_body": {
+    "detail": "El producto 'Rib-Eye a la Parrilla 400g' se encuentra agotado actualmente."
+  },
+  "prueba3_llamada_transfer": {
+    "id": 10,
+    "telefono": "+52 55 7711 2233",
+    "duracion_segundos": 39,
+    "intencion": "Transferencia a Humano",
+    "transcripcion": [
+      {
+        "rol": "ia",
+        "texto": "Gracias por llamar a RestoVoice Bistro & Grill, te atiende nuestro asistente de voz IA. ¿En qué te ayudo hoy?",
+        "hora": "13:12"
+      },
+      {
+        "rol": "cliente",
+        "texto": "Quiero hablar con el gerente o recepción para cotizar un evento privado de 35 personas",
+        "hora": "13:12"
+      },
+      {
+        "rol": "tool",
+        "tool_name": "transferir_humano",
+        "texto": "POST /api/ai/transferir-humano → Alerta urgente enviada a recepción (+52 55 5208 9900).",
+        "hora": "13:12"
+      },
+      {
+        "rol": "ia",
+        "texto": "Con mucho gusto, te transfiero enseguida con recepción (+52 55 5208 9900) en RestoVoice Bistro & Grill. Ya envié una alerta al panel para que tomen tu llamada.",
+        "hora": "13:12"
+      }
+    ],
+    "herramientas_usadas": [
+      "transferir_humano"
+    ],
+    "referencia_id": null,
+    "whatsapp_enviado": false,
+    "escalada_humano": true,
+    "created_at": "2026-11-26T20:12:38.034256"
+  }
+}

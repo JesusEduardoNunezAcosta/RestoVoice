@@ -1,0 +1,2459 @@
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
+from difflib import SequenceMatcher
+import re
+import unicodedata
+from typing import Any, List, Optional
+
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import desc, func
+from sqlalchemy.orm import Session, joinedload
+
+from database import DATABASE_URL, SessionLocal, get_db, init_db
+from models import (
+    ConfiguracionRestaurante,
+    DetalleOrden,
+    EstadoMesa,
+    EstadoOrden,
+    EstadoReservacion,
+    Mesa,
+    MetodoPago,
+    NotificacionEnviada,
+    Orden,
+    OrigenOrden,
+    OrigenReservacion,
+    Producto,
+    RegistroLlamada,
+    Reservacion,
+    TipoOrden,
+)
+from notifications import notification_service
+from schemas import (
+    ConfiguracionRestauranteOut,
+    ConfiguracionRestauranteUpdate,
+    DetalleOrdenOut,
+    MesaOut,
+    MesaUpdate,
+    MetricasTurnoOut,
+    NotificacionEnviadaOut,
+    OrdenAIRequest,
+    OrdenCobroRequest,
+    OrdenCreate,
+    OrdenEstadoUpdate,
+    OrdenOut,
+    ProductoDisponibilidadUpdate,
+    ProductoOut,
+    RegistroLlamadaOut,
+    ReservacionAIRequest,
+    ReservacionCreate,
+    ReservacionOut,
+    SimularLlamadaRequest,
+    SimularLlamadaResponse,
+    TransferirHumanoRequest,
+    TransferirHumanoResponse,
+)
+from seed import seed_database, seed_default_config
+
+
+# ---------------------------------------------------------------------------
+# WebSocket Connection Manager
+# ---------------------------------------------------------------------------
+class ConnectionManager:
+    def __init__(self) -> None:
+        self.active_connections: list[WebSocket] = []
+
+    async def connect(self, websocket: WebSocket) -> None:
+        await websocket.accept()
+        self.active_connections.append(websocket)
+
+    def disconnect(self, websocket: WebSocket) -> None:
+        if websocket in self.active_connections:
+            self.active_connections.remove(websocket)
+
+    async def broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
+        message = {
+            "event": event_type,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "data": payload,
+        }
+        stale: list[WebSocket] = []
+        for ws in list(self.active_connections):
+            try:
+                await ws.send_json(message)
+            except Exception:
+                stale.append(ws)
+        for ws in stale:
+            self.disconnect(ws)
+
+
+ws_manager = ConnectionManager()
+
+
+# ---------------------------------------------------------------------------
+# Lifespan & FastAPI App
+# ---------------------------------------------------------------------------
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    with SessionLocal() as db:
+        seed_database(db, force=False)
+    yield
+
+
+app = FastAPI(
+    title="RestoVoice AI + POS API",
+    version="1.1.0",
+    description="API REST, WebSockets, Notificaciones WhatsApp/SMS y 9 Tools de Function Calling para RestoVoice AI + POS.",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ---------------------------------------------------------------------------
+# Background Notification Helpers (async so they can broadcast WS too)
+# ---------------------------------------------------------------------------
+async def _bg_send_reservation_confirmation(
+    *,
+    referencia_id: str,
+    cliente_nombre: str,
+    telefono: str,
+    fecha_hora_legible: str,
+    personas: int,
+    mesa_numero: Optional[int],
+    restaurante: str,
+) -> None:
+    notif = notification_service.send_reservation_confirmation(
+        referencia_id=referencia_id,
+        cliente_nombre=cliente_nombre,
+        telefono=telefono,
+        fecha_hora_legible=fecha_hora_legible,
+        personas=personas,
+        mesa_numero=mesa_numero,
+        restaurante=restaurante,
+    )
+    await ws_manager.broadcast("notificacion_enviada", notif)
+
+
+async def _bg_send_reservation_cancellation(
+    *,
+    referencia_id: str,
+    cliente_nombre: str,
+    telefono: str,
+    restaurante: str,
+) -> None:
+    notif = notification_service.send_reservation_cancellation(
+        referencia_id=referencia_id,
+        cliente_nombre=cliente_nombre,
+        telefono=telefono,
+        restaurante=restaurante,
+    )
+    await ws_manager.broadcast("notificacion_enviada", notif)
+
+
+async def _bg_send_order_confirmation(
+    *,
+    folio: str,
+    cliente_nombre: str,
+    telefono: str,
+    tipo: str,
+    resumen_items: str,
+    total: float,
+    restaurante: str,
+) -> None:
+    notif = notification_service.send_order_confirmation(
+        folio=folio,
+        cliente_nombre=cliente_nombre,
+        telefono=telefono,
+        tipo=tipo,
+        resumen_items=resumen_items,
+        total=total,
+        restaurante=restaurante,
+    )
+    await ws_manager.broadcast("notificacion_enviada", notif)
+
+
+# ---------------------------------------------------------------------------
+# Helpers de negocio, normalización y serialización
+# ---------------------------------------------------------------------------
+IVA_RATE = Decimal("0.16")
+
+
+def _norm(text: str) -> str:
+    s = unicodedata.normalize("NFKD", text.lower().strip())
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _digits(text: Optional[str]) -> str:
+    return re.sub(r"\D", "", text or "")
+
+
+def _q2(val: Decimal) -> Decimal:
+    return val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _get_or_init_config(db: Session) -> ConfiguracionRestaurante:
+    cfg = db.query(ConfiguracionRestaurante).first()
+    if not cfg:
+        cfg = seed_default_config(db)
+        db.commit()
+        db.refresh(cfg)
+    return cfg
+
+
+def _next_folio(db: Session) -> str:
+    folios = [row[0] for row in db.query(Orden.folio).all()]
+    max_num = 100
+    for f in folios:
+        m = re.search(r"(\d+)$", f or "")
+        if m:
+            max_num = max(max_num, int(m.group(1)))
+    return f"ORD-{max_num + 1}"
+
+
+def _serialize_orden(orden: Orden) -> OrdenOut:
+    detalles_out = [
+        DetalleOrdenOut(
+            id=d.id,
+            producto_id=d.producto_id,
+            producto_nombre=d.producto.nombre if d.producto else f"Producto #{d.producto_id}",
+            cantidad=d.cantidad,
+            precio_unitario=float(d.precio_unitario),
+            notas=d.notas,
+            subtotal=float(d.subtotal),
+        )
+        for d in orden.detalles
+    ]
+    return OrdenOut(
+        id=orden.id,
+        folio=orden.folio,
+        tipo=orden.tipo,
+        mesa_id=orden.mesa_id,
+        mesa_numero=orden.mesa.numero if orden.mesa else None,
+        cliente_nombre=orden.cliente_nombre,
+        telefono=orden.telefono,
+        direccion_entrega=orden.direccion_entrega,
+        metodo_pago=orden.metodo_pago,
+        subtotal=float(orden.subtotal),
+        impuestos=float(orden.impuestos),
+        total=float(orden.total),
+        iva_incluido=orden.iva_incluido,
+        estado=orden.estado,
+        pagada=orden.pagada,
+        origen=orden.origen,
+        whatsapp_enviado=orden.whatsapp_enviado,
+        created_at=orden.created_at,
+        detalles=detalles_out,
+    )
+
+
+def _serialize_reservacion(res: Reservacion) -> ReservacionOut:
+    return ReservacionOut(
+        id=res.id,
+        cliente_nombre=res.cliente_nombre,
+        telefono=res.telefono,
+        fecha_hora=res.fecha_hora,
+        personas=res.personas,
+        mesa_id=res.mesa_id,
+        mesa_numero=res.mesa.numero if res.mesa else None,
+        mesa_zona=res.mesa.zona if res.mesa else None,
+        origen=res.origen,
+        estado=res.estado,
+        notas=res.notas,
+        whatsapp_enviado=res.whatsapp_enviado,
+        created_at=res.created_at,
+    )
+
+
+def _serialize_mesa(db: Session, mesa: Mesa) -> MesaOut:
+    active_orders = (
+        db.query(Orden)
+        .filter(
+            Orden.mesa_id == mesa.id,
+            Orden.pagada == False,  # noqa: E712
+            Orden.estado != EstadoOrden.cancelada,
+        )
+        .order_by(desc(Orden.created_at))
+        .all()
+    )
+    consumo = sum((float(o.total) for o in active_orders), 0.0)
+    latest_order = active_orders[0] if active_orders else None
+
+    next_res = (
+        db.query(Reservacion)
+        .filter(
+            Reservacion.mesa_id == mesa.id,
+            Reservacion.estado == EstadoReservacion.confirmada,
+        )
+        .order_by(Reservacion.fecha_hora.asc())
+        .first()
+    )
+
+    cliente_actual: Optional[str] = None
+    if latest_order:
+        cliente_actual = latest_order.cliente_nombre
+    elif next_res and mesa.estado == EstadoMesa.reservada:
+        cliente_actual = next_res.cliente_nombre
+
+    return MesaOut(
+        id=mesa.id,
+        numero=mesa.numero,
+        capacidad=mesa.capacidad,
+        zona=mesa.zona,
+        estado=mesa.estado,
+        cliente_actual=cliente_actual,
+        consumo_acumulado=round(consumo, 2),
+        orden_activa_id=latest_order.id if latest_order else None,
+        orden_activa_folio=latest_order.folio if latest_order else None,
+        reservacion_proxima=next_res.fecha_hora.isoformat() if next_res else None,
+    )
+
+
+def _compute_metrics(db: Session) -> MetricasTurnoOut:
+    today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    ordenes_hoy = (
+        db.query(Orden)
+        .filter(Orden.estado != EstadoOrden.cancelada, Orden.created_at >= today_start - timedelta(hours=12))
+        .all()
+    )
+    ventas_dia = sum((float(o.total) for o in ordenes_hoy if o.pagada or o.estado != EstadoOrden.cancelada), 0.0)
+    ordenes_activas = sum(
+        1 for o in ordenes_hoy if o.estado in (EstadoOrden.pendiente, EstadoOrden.preparando, EstadoOrden.lista)
+    )
+    ordenes_ia_hoy = sum(1 for o in ordenes_hoy if o.origen == OrigenOrden.voz_ia)
+    ticket_promedio = round(ventas_dia / len(ordenes_hoy), 2) if ordenes_hoy else 0.0
+
+    mesas = db.query(Mesa).all()
+    mesas_ocupadas = sum(1 for m in mesas if m.estado == EstadoMesa.ocupada)
+    mesas_reservadas = sum(1 for m in mesas if m.estado == EstadoMesa.reservada)
+    llamadas_ia_hoy = db.query(func.count(RegistroLlamada.id)).scalar() or 0
+
+    return MetricasTurnoOut(
+        ventas_dia=round(ventas_dia, 2),
+        ordenes_activas=ordenes_activas,
+        mesas_ocupadas=mesas_ocupadas,
+        mesas_reservadas=mesas_reservadas,
+        total_mesas=len(mesas),
+        llamadas_ia_hoy=int(llamadas_ia_hoy),
+        ordenes_ia_hoy=ordenes_ia_hoy,
+        ticket_promedio=ticket_promedio,
+    )
+
+
+def _resolve_producto(db: Session, producto_id: Optional[int], nombre_producto: Optional[str]) -> Producto:
+    if producto_id is not None:
+        prod = db.query(Producto).filter(Producto.id == producto_id).first()
+        if not prod:
+            raise HTTPException(status_code=404, detail=f"Producto con ID {producto_id} no encontrado.")
+        return prod
+
+    if not nombre_producto:
+        raise HTTPException(status_code=400, detail="Debes especificar 'producto_id' o 'nombre_producto'.")
+
+    productos = db.query(Producto).all()
+    query_norm = _norm(nombre_producto)
+    query_tokens = set(query_norm.split())
+
+    synonyms = {
+        "hamburguesa": "hamburguesa brasa clasica",
+        "hamburguesas": "hamburguesa brasa clasica",
+        "burger": "hamburguesa brasa clasica",
+        "burgers": "hamburguesa brasa clasica",
+        "smash": "hamburguesa doble smash trufa",
+        "papas": "papas gajo trufadas",
+        "limonada": "limonada mineral con hierbabuena",
+        "limonadas": "limonada mineral con hierbabuena",
+        "horchata": "agua de horchata artesanal",
+        "cerveza": "cerveza artesanal pale ale",
+        "cervezas": "cerveza artesanal pale ale",
+        "chela": "cerveza artesanal pale ale",
+        "margarita": "margarita de mezcal maracuya",
+        "margaritas": "margarita de mezcal maracuya",
+        "mezcal": "margarita de mezcal maracuya",
+        "guacamole": "guacamole tradicional",
+        "queso": "queso fundido con chorizo",
+        "arrachera": "arrachera nortena 300g",
+        "salmon": "salmon al grill con esparragos",
+        "enchiladas": "enchiladas suizas de pollo",
+        "tacos de rib eye": "tacos de rib eye 3 pzas",
+        "tacos rib eye": "tacos de rib eye 3 pzas",
+        "tacos de camaron": "tacos gobernador de camaron 3 pzas",
+        "tacos gobernador": "tacos gobernador de camaron 3 pzas",
+        "tacos": "tacos de rib eye 3 pzas",
+        "pastel": "pastel de chocolate volcan",
+        "chocolate": "pastel de chocolate volcan",
+        "cheesecake": "cheesecake de guayaba rosa",
+        "churros": "churros con cajeta de celaya",
+        "rib eye": "rib eye a la parrilla 400g",
+        "ribeye": "rib eye a la parrilla 400g",
+    }
+    target = synonyms.get(query_norm, query_norm)
+    target_tokens = set(target.split())
+
+    best_prod: Optional[Producto] = None
+    best_score = 0.0
+
+    for p in productos:
+        p_norm = _norm(p.nombre)
+        if target == p_norm:
+            return p
+        score = SequenceMatcher(None, target, p_norm).ratio()
+        if target in p_norm or p_norm in target:
+            score += 0.35
+        p_tokens = set(p_norm.split())
+        overlap = len(target_tokens & p_tokens) + len(query_tokens & p_tokens)
+        if overlap:
+            score += 0.18 * overlap
+        if p.disponible:
+            score += 0.03
+        if score > best_score:
+            best_score = score
+            best_prod = p
+
+    if not best_prod or best_score < 0.42:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No se encontró un platillo coincidente con '{nombre_producto}' en el menú.",
+        )
+    return best_prod
+
+
+def _select_optimal_table(db: Session, personas: int, mesa_id: Optional[int] = None) -> Optional[Mesa]:
+    if mesa_id is not None:
+        mesa = db.query(Mesa).filter(Mesa.id == mesa_id).first()
+        if not mesa:
+            raise HTTPException(status_code=404, detail=f"Mesa {mesa_id} no encontrada.")
+        return mesa
+
+    candidates = (
+        db.query(Mesa)
+        .filter(Mesa.estado == EstadoMesa.libre, Mesa.capacidad >= personas)
+        .order_by(Mesa.capacidad.asc(), Mesa.numero.asc())
+        .all()
+    )
+    return candidates[0] if candidates else None
+
+
+def _build_and_save_order(
+    db: Session,
+    *,
+    tipo: TipoOrden,
+    mesa_id: Optional[int],
+    cliente_nombre: str,
+    telefono: Optional[str],
+    direccion_entrega: Optional[str],
+    metodo_pago: MetodoPago,
+    iva_incluido: bool,
+    pagada: bool,
+    origen: OrigenOrden,
+    items: list[dict[str, Any]],
+) -> Orden:
+    if tipo == TipoOrden.mesa:
+        if not mesa_id:
+            raise HTTPException(status_code=400, detail="Selecciona una mesa para órdenes 'En Mesa'.")
+        mesa = db.query(Mesa).filter(Mesa.id == mesa_id).first()
+        if not mesa:
+            raise HTTPException(status_code=404, detail="La mesa seleccionada no existe.")
+    else:
+        mesa = None
+        if not telefono or not telefono.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="El teléfono del cliente es obligatorio para pedidos Para Recoger o A Domicilio.",
+            )
+
+    if tipo == TipoOrden.domicilio and (not direccion_entrega or not direccion_entrega.strip()):
+        direccion_entrega = "Dirección confirmada por teléfono"
+
+    detalles: list[DetalleOrden] = []
+    raw_sum = Decimal("0.00")
+
+    for raw_item in items:
+        prod = _resolve_producto(db, raw_item.get("producto_id"), raw_item.get("nombre_producto"))
+        if not prod.disponible:
+            raise HTTPException(
+                status_code=400,
+                detail=f"El producto '{prod.nombre}' se encuentra agotado actualmente.",
+            )
+        qty = int(raw_item.get("cantidad", 1))
+        if qty < 1:
+            raise HTTPException(status_code=400, detail="La cantidad debe ser al menos 1.")
+        line_sub = _q2(Decimal(prod.precio) * qty)
+        raw_sum += line_sub
+        detalles.append(
+            DetalleOrden(
+                producto_id=prod.id,
+                cantidad=qty,
+                precio_unitario=prod.precio,
+                notas=raw_item.get("notas"),
+                subtotal=line_sub,
+            )
+        )
+
+    if iva_incluido:
+        total = _q2(raw_sum)
+        subtotal = _q2(total / (Decimal("1.00") + IVA_RATE))
+        impuestos = _q2(total - subtotal)
+    else:
+        subtotal = _q2(raw_sum)
+        impuestos = _q2(subtotal * IVA_RATE)
+        total = _q2(subtotal + impuestos)
+
+    folio = _next_folio(db)
+    orden = Orden(
+        folio=folio,
+        tipo=tipo,
+        mesa_id=mesa.id if mesa else None,
+        cliente_nombre=cliente_nombre.strip(),
+        telefono=telefono.strip() if telefono else None,
+        direccion_entrega=direccion_entrega.strip() if direccion_entrega else None,
+        metodo_pago=metodo_pago,
+        subtotal=subtotal,
+        impuestos=impuestos,
+        total=total,
+        iva_incluido=iva_incluido,
+        estado=EstadoOrden.pendiente,
+        pagada=pagada,
+        origen=origen,
+        detalles=detalles,
+    )
+    db.add(orden)
+
+    if mesa:
+        mesa.estado = EstadoMesa.ocupada
+
+    db.commit()
+    db.refresh(orden)
+    orden = (
+        db.query(Orden)
+        .options(joinedload(Orden.detalles).joinedload(DetalleOrden.producto), joinedload(Orden.mesa))
+        .filter(Orden.id == orden.id)
+        .first()
+    )
+    assert orden is not None
+    return orden
+
+
+async def _cancel_reservation_and_release_table(
+    db: Session,
+    res_id: int,
+    background_tasks: BackgroundTasks,
+) -> ReservacionOut:
+    res = db.query(Reservacion).options(joinedload(Reservacion.mesa)).filter(Reservacion.id == res_id).first()
+    if not res:
+        raise HTTPException(status_code=404, detail=f"Reservación #{res_id} no encontrada.")
+
+    res.estado = EstadoReservacion.cancelada
+    mesa_to_emit: Optional[Mesa] = None
+    if res.mesa and res.mesa.estado == EstadoMesa.reservada:
+        other_confirmed = (
+            db.query(Reservacion)
+            .filter(
+                Reservacion.mesa_id == res.mesa.id,
+                Reservacion.id != res.id,
+                Reservacion.estado == EstadoReservacion.confirmada,
+            )
+            .count()
+        )
+        if other_confirmed == 0:
+            res.mesa.estado = EstadoMesa.libre
+            mesa_to_emit = res.mesa
+
+    res.whatsapp_enviado = True
+    db.commit()
+    db.refresh(res)
+    out = _serialize_reservacion(res)
+
+    cfg = _get_or_init_config(db)
+    background_tasks.add_task(
+        _bg_send_reservation_cancellation,
+        referencia_id=f"RES-{res.id}",
+        cliente_nombre=res.cliente_nombre,
+        telefono=res.telefono,
+        restaurante=cfg.nombre_restaurante,
+    )
+
+    await ws_manager.broadcast("reservacion_actualizada", out.model_dump(mode="json"))
+    if mesa_to_emit:
+        await ws_manager.broadcast("mesa_actualizada", _serialize_mesa(db, mesa_to_emit).model_dump(mode="json"))
+    await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# WebSocket Endpoint
+# ---------------------------------------------------------------------------
+@app.websocket("/ws/pos")
+async def websocket_pos(websocket: WebSocket):
+    await ws_manager.connect(websocket)
+    try:
+        await websocket.send_json(
+            {
+                "event": "conectado",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "data": {"status": "online", "agent": "RestoVoice AI"},
+            }
+        )
+        while True:
+            msg = await websocket.receive_text()
+            if msg == "ping":
+                await websocket.send_json({"event": "pong", "timestamp": datetime.now(timezone.utc).isoformat()})
+    except WebSocketDisconnect:
+        ws_manager.disconnect(websocket)
+    except Exception:
+        ws_manager.disconnect(websocket)
+
+
+# ---------------------------------------------------------------------------
+# Salud, Métricas, Configuración Restaurante y Notificaciones
+# ---------------------------------------------------------------------------
+@app.get("/api/health")
+def health_check():
+    return {
+        "status": "ok",
+        "service": "RestoVoice AI + POS",
+        "database_driver": "postgresql" if DATABASE_URL.startswith("postgresql") else "sqlite",
+        "ai_voice_agent": "online",
+        "twilio_mode": "twilio_live" if notification_service.is_live_enabled else "simulacion",
+    }
+
+
+@app.get("/api/metrics", response_model=MetricasTurnoOut)
+def get_metrics(db: Session = Depends(get_db)):
+    return _compute_metrics(db)
+
+
+@app.get("/api/configuracion", response_model=ConfiguracionRestauranteOut)
+def get_configuracion(db: Session = Depends(get_db)):
+    return _get_or_init_config(db)
+
+
+@app.put("/api/configuracion", response_model=ConfiguracionRestauranteOut)
+async def update_configuracion(body: ConfiguracionRestauranteUpdate, db: Session = Depends(get_db)):
+    cfg = _get_or_init_config(db)
+    cfg.nombre_restaurante = body.nombre_restaurante.strip()
+    cfg.direccion_completa = body.direccion_completa.strip()
+    cfg.referencia_ubicacion = body.referencia_ubicacion.strip()
+    cfg.horarios_por_dia = body.horarios_por_dia
+    cfg.telefono_recepcion = body.telefono_recepcion.strip()
+    cfg.metodos_pago_aceptados = [m.strip() for m in body.metodos_pago_aceptados if m.strip()]
+    cfg.servicios_disponibles = body.servicios_disponibles
+    db.commit()
+    db.refresh(cfg)
+    out = ConfiguracionRestauranteOut.model_validate(cfg)
+    await ws_manager.broadcast("configuracion_actualizada", out.model_dump(mode="json"))
+    return out
+
+
+@app.get("/api/notificaciones", response_model=List[NotificacionEnviadaOut])
+def list_notificaciones(db: Session = Depends(get_db)):
+    return db.query(NotificacionEnviada).order_by(desc(NotificacionEnviada.created_at)).limit(50).all()
+
+
+# ---------------------------------------------------------------------------
+# POS Endpoints: Productos
+# ---------------------------------------------------------------------------
+@app.get("/api/productos", response_model=List[ProductoOut])
+def list_productos(
+    categoria: Optional[str] = None,
+    q: Optional[str] = None,
+    solo_disponibles: bool = False,
+    db: Session = Depends(get_db),
+):
+    query = db.query(Producto)
+    if categoria and categoria.lower() != "todos":
+        query = query.filter(Producto.categoria == categoria)
+    if solo_disponibles:
+        query = query.filter(Producto.disponible == True)  # noqa: E712
+    productos = query.order_by(Producto.categoria.asc(), Producto.nombre.asc()).all()
+    if q:
+        qn = _norm(q)
+        productos = [p for p in productos if qn in _norm(p.nombre) or qn in _norm(p.descripcion)]
+    return productos
+
+
+@app.patch("/api/productos/{producto_id}/disponibilidad", response_model=ProductoOut)
+async def toggle_producto_disponibilidad(
+    producto_id: int,
+    body: ProductoDisponibilidadUpdate,
+    db: Session = Depends(get_db),
+):
+    prod = db.query(Producto).filter(Producto.id == producto_id).first()
+    if not prod:
+        raise HTTPException(status_code=404, detail="Producto no encontrado.")
+    prod.disponible = body.disponible
+    db.commit()
+    db.refresh(prod)
+    out = ProductoOut.model_validate(prod)
+    await ws_manager.broadcast("producto_actualizado", out.model_dump(mode="json"))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# POS Endpoints: Mesas
+# ---------------------------------------------------------------------------
+@app.get("/api/mesas", response_model=List[MesaOut])
+def list_mesas(db: Session = Depends(get_db)):
+    mesas = db.query(Mesa).order_by(Mesa.numero.asc()).all()
+    return [_serialize_mesa(db, m) for m in mesas]
+
+
+@app.patch("/api/mesas/{mesa_id}", response_model=MesaOut)
+async def update_mesa(mesa_id: int, body: MesaUpdate, db: Session = Depends(get_db)):
+    mesa = db.query(Mesa).filter(Mesa.id == mesa_id).first()
+    if not mesa:
+        raise HTTPException(status_code=404, detail="Mesa no encontrada.")
+    mesa.estado = body.estado
+    db.commit()
+    db.refresh(mesa)
+    out = _serialize_mesa(db, mesa)
+    await ws_manager.broadcast("mesa_actualizada", out.model_dump(mode="json"))
+    await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# POS Endpoints: Órdenes
+# ---------------------------------------------------------------------------
+@app.get("/api/ordenes", response_model=List[OrdenOut])
+def list_ordenes(
+    activas: bool = False,
+    mesa_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+):
+    query = db.query(Orden).options(
+        joinedload(Orden.detalles).joinedload(DetalleOrden.producto),
+        joinedload(Orden.mesa),
+    )
+    if activas:
+        query = query.filter(Orden.estado.in_([EstadoOrden.pendiente, EstadoOrden.preparando, EstadoOrden.lista]))
+    if mesa_id is not None:
+        query = query.filter(Orden.mesa_id == mesa_id)
+    ordenes = query.order_by(Orden.created_at.asc() if activas else Orden.created_at.desc()).all()
+    return [_serialize_orden(o) for o in ordenes]
+
+
+@app.get("/api/ordenes/{orden_id}", response_model=OrdenOut)
+def get_orden(orden_id: int, db: Session = Depends(get_db)):
+    orden = (
+        db.query(Orden)
+        .options(joinedload(Orden.detalles).joinedload(DetalleOrden.producto), joinedload(Orden.mesa))
+        .filter(Orden.id == orden_id)
+        .first()
+    )
+    if not orden:
+        raise HTTPException(status_code=404, detail="Orden no encontrada.")
+    return _serialize_orden(orden)
+
+
+@app.post("/api/ordenes", response_model=OrdenOut, status_code=201)
+async def create_orden_pos(body: OrdenCreate, db: Session = Depends(get_db)):
+    orden = _build_and_save_order(
+        db,
+        tipo=body.tipo,
+        mesa_id=body.mesa_id,
+        cliente_nombre=body.cliente_nombre,
+        telefono=body.telefono,
+        direccion_entrega=body.direccion_entrega,
+        metodo_pago=body.metodo_pago,
+        iva_incluido=body.iva_incluido,
+        pagada=body.pagada,
+        origen=body.origen,
+        items=[i.model_dump() for i in body.items],
+    )
+    out = _serialize_orden(orden)
+    await ws_manager.broadcast("nueva_orden", out.model_dump(mode="json"))
+    if orden.mesa:
+        await ws_manager.broadcast("mesa_actualizada", _serialize_mesa(db, orden.mesa).model_dump(mode="json"))
+    await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+    return out
+
+
+@app.patch("/api/ordenes/{orden_id}/estado", response_model=OrdenOut)
+async def update_orden_estado(orden_id: int, body: OrdenEstadoUpdate, db: Session = Depends(get_db)):
+    orden = (
+        db.query(Orden)
+        .options(joinedload(Orden.detalles).joinedload(DetalleOrden.producto), joinedload(Orden.mesa))
+        .filter(Orden.id == orden_id)
+        .first()
+    )
+    if not orden:
+        raise HTTPException(status_code=404, detail="Orden no encontrada.")
+    orden.estado = body.estado
+    db.commit()
+    db.refresh(orden)
+    out = _serialize_orden(orden)
+    await ws_manager.broadcast("orden_actualizada", out.model_dump(mode="json"))
+    await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+    return out
+
+
+@app.post("/api/ordenes/{orden_id}/cobrar", response_model=OrdenOut)
+async def cobrar_orden(orden_id: int, body: OrdenCobroRequest, db: Session = Depends(get_db)):
+    orden = (
+        db.query(Orden)
+        .options(joinedload(Orden.detalles).joinedload(DetalleOrden.producto), joinedload(Orden.mesa))
+        .filter(Orden.id == orden_id)
+        .first()
+    )
+    if not orden:
+        raise HTTPException(status_code=404, detail="Orden no encontrada.")
+    if body.metodo_pago == MetodoPago.efectivo and body.monto_recibido is not None:
+        if Decimal(str(body.monto_recibido)) < orden.total:
+            raise HTTPException(status_code=400, detail="El monto recibido es menor al total de la cuenta.")
+
+    orden.metodo_pago = body.metodo_pago
+    orden.pagada = True
+    if orden.estado == EstadoOrden.lista:
+        orden.estado = EstadoOrden.entregada
+
+    mesa_actualizada: Optional[Mesa] = None
+    if orden.mesa and body.cerrar_mesa:
+        other_unpaid = (
+            db.query(Orden)
+            .filter(
+                Orden.mesa_id == orden.mesa.id,
+                Orden.id != orden.id,
+                Orden.pagada == False,  # noqa: E712
+                Orden.estado != EstadoOrden.cancelada,
+            )
+            .count()
+        )
+        if other_unpaid == 0:
+            orden.mesa.estado = EstadoMesa.libre
+            mesa_actualizada = orden.mesa
+
+    db.commit()
+    db.refresh(orden)
+    out = _serialize_orden(orden)
+    await ws_manager.broadcast("orden_actualizada", out.model_dump(mode="json"))
+    if mesa_actualizada:
+        await ws_manager.broadcast("mesa_actualizada", _serialize_mesa(db, mesa_actualizada).model_dump(mode="json"))
+    await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# POS Endpoints: Reservaciones
+# ---------------------------------------------------------------------------
+@app.get("/api/reservaciones", response_model=List[ReservacionOut])
+def list_reservaciones(db: Session = Depends(get_db)):
+    reservas = (
+        db.query(Reservacion)
+        .options(joinedload(Reservacion.mesa))
+        .order_by(Reservacion.fecha_hora.asc())
+        .all()
+    )
+    return [_serialize_reservacion(r) for r in reservas]
+
+
+@app.post("/api/reservaciones", response_model=ReservacionOut, status_code=201)
+async def create_reservacion_pos(body: ReservacionCreate, db: Session = Depends(get_db)):
+    mesa = _select_optimal_table(db, body.personas, body.mesa_id)
+    if not mesa:
+        raise HTTPException(
+            status_code=409,
+            detail=f"No hay mesas libres con capacidad para {body.personas} personas en este momento.",
+        )
+
+    res = Reservacion(
+        cliente_nombre=body.cliente_nombre.strip(),
+        telefono=body.telefono.strip(),
+        fecha_hora=body.fecha_hora,
+        personas=body.personas,
+        mesa_id=mesa.id,
+        origen=body.origen,
+        estado=EstadoReservacion.confirmada,
+        notas=body.notas,
+    )
+    mesa.estado = EstadoMesa.reservada
+    db.add(res)
+    db.commit()
+    db.refresh(res)
+    res = db.query(Reservacion).options(joinedload(Reservacion.mesa)).filter(Reservacion.id == res.id).first()
+    assert res is not None
+
+    out = _serialize_reservacion(res)
+    await ws_manager.broadcast("nueva_reservacion", out.model_dump(mode="json"))
+    await ws_manager.broadcast("mesa_actualizada", _serialize_mesa(db, mesa).model_dump(mode="json"))
+    await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+    return out
+
+
+@app.post("/api/reservaciones/{res_id}/sentar", response_model=ReservacionOut)
+async def sentar_reservacion(res_id: int, db: Session = Depends(get_db)):
+    res = db.query(Reservacion).options(joinedload(Reservacion.mesa)).filter(Reservacion.id == res_id).first()
+    if not res:
+        raise HTTPException(status_code=404, detail="Reservación no encontrada.")
+    if res.estado == EstadoReservacion.cancelada:
+        raise HTTPException(status_code=400, detail="No se puede sentar una reservación cancelada.")
+
+    mesa = res.mesa or _select_optimal_table(db, res.personas)
+    if not mesa:
+        raise HTTPException(status_code=409, detail="No hay mesa disponible para sentar a este grupo.")
+
+    res.mesa_id = mesa.id
+    res.estado = EstadoReservacion.sentada
+    mesa.estado = EstadoMesa.ocupada
+    db.commit()
+    db.refresh(res)
+    res = db.query(Reservacion).options(joinedload(Reservacion.mesa)).filter(Reservacion.id == res.id).first()
+    assert res is not None
+
+    out = _serialize_reservacion(res)
+    await ws_manager.broadcast("reservacion_actualizada", out.model_dump(mode="json"))
+    await ws_manager.broadcast("mesa_actualizada", _serialize_mesa(db, mesa).model_dump(mode="json"))
+    await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+    return out
+
+
+@app.post("/api/reservaciones/{res_id}/cancelar", response_model=ReservacionOut)
+async def cancelar_reservacion(
+    res_id: int,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    return await _cancel_reservation_and_release_table(db, res_id, background_tasks)
+
+
+# ---------------------------------------------------------------------------
+# POS Endpoints: Historial de Llamadas IA
+# ---------------------------------------------------------------------------
+@app.get("/api/llamadas", response_model=List[RegistroLlamadaOut])
+def list_llamadas(db: Session = Depends(get_db)):
+    return db.query(RegistroLlamada).order_by(desc(RegistroLlamada.created_at)).all()
+
+
+# ---------------------------------------------------------------------------
+# AI VOICE / FUNCTION CALLING TOOLS ENDPOINTS (9 Tools — OpenAI / Vapi / Retell)
+# ---------------------------------------------------------------------------
+@app.get("/api/ai/tools-schema")
+def get_ai_tools_schema():
+    """JSON Schema oficial con las 9 Tools listo para OpenAI Function Calling, Vapi.ai y Retell AI."""
+    return {
+        "provider_compatibility": ["OpenAI Function Calling", "Vapi.ai", "Retell AI"],
+        "base_url_hint": "http://localhost:8000",
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "consultar_info_restaurante",
+                    "description": "Obtiene la información actualizada del restaurante (nombre, dirección, referencias de ubicación, horarios por día, métodos de pago aceptados, teléfono de recepción y servicios como terraza, estacionamiento, Wi-Fi y domicilio) para responder dudas frecuentes.",
+                    "endpoint": {"method": "GET", "path": "/api/ai/info-restaurante"},
+                    "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "consultar_menu",
+                    "description": "Obtiene únicamente los platillos y bebidas disponibles actualmente agrupados por categoría con precios en MXN.",
+                    "endpoint": {"method": "GET", "path": "/api/ai/menu"},
+                    "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "consultar_disponibilidad",
+                    "description": "Verifica aforo y mesas libres disponibles para una fecha/hora y número de personas.",
+                    "endpoint": {"method": "GET", "path": "/api/ai/disponibilidad"},
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "fecha_hora": {
+                                "type": "string",
+                                "format": "date-time",
+                                "description": "Fecha y hora solicitada en formato ISO-8601 (ej. 2026-11-23T20:00:00Z).",
+                            },
+                            "personas": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 20,
+                                "description": "Número de comensales.",
+                            },
+                        },
+                        "required": ["fecha_hora", "personas"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "crear_reservacion",
+                    "description": "Registra una reservación telefónica, asigna automáticamente la mesa óptima libre, envía confirmación por WhatsApp/SMS y notifica al POS en tiempo real.",
+                    "endpoint": {"method": "POST", "path": "/api/ai/reservaciones"},
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "cliente_nombre": {"type": "string", "description": "Nombre completo del cliente."},
+                            "telefono": {"type": "string", "description": "Teléfono del cliente para confirmación por WhatsApp/SMS."},
+                            "fecha_hora": {"type": "string", "format": "date-time", "description": "Fecha y hora ISO-8601."},
+                            "personas": {"type": "integer", "minimum": 1, "maximum": 20},
+                            "notas": {"type": "string", "description": "Preferencias especiales (terraza, silla alta, aniversario)."},
+                        },
+                        "required": ["cliente_nombre", "telefono", "fecha_hora", "personas"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "consultar_reservacion",
+                    "description": "Consulta las reservaciones activas de un cliente buscando por su número telefónico.",
+                    "endpoint": {"method": "GET", "path": "/api/ai/reservaciones/{telefono}"},
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "telefono": {
+                                "type": "string",
+                                "description": "Número telefónico del cliente (puede incluir o no lada).",
+                            }
+                        },
+                        "required": ["telefono"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "cancelar_reservacion",
+                    "description": "Cancela una reservación existente por su ID, libera la mesa asignada regresándola a estado libre, notifica al POS vía WebSocket y envía confirmación de cancelación por WhatsApp/SMS.",
+                    "endpoint": {"method": "PATCH", "path": "/api/ai/reservaciones/{reservacion_id}/cancelar"},
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "reservacion_id": {
+                                "type": "integer",
+                                "description": "ID numérico de la reservación a cancelar (obtenido previamente con consultar_reservacion).",
+                            }
+                        },
+                        "required": ["reservacion_id"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "crear_orden",
+                    "description": "Crea una orden telefónica (para recoger o a domicilio), valida disponibilidad, calcula totales con IVA en servidor, envía confirmación por WhatsApp/SMS y la manda directo al monitor de cocina.",
+                    "endpoint": {"method": "POST", "path": "/api/ai/ordenes"},
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "tipo": {"type": "string", "enum": ["recoger", "domicilio", "mesa"]},
+                            "cliente_nombre": {"type": "string"},
+                            "telefono": {"type": "string"},
+                            "direccion_entrega": {"type": "string", "description": "Requerida si tipo es 'domicilio'."},
+                            "metodo_pago": {
+                                "type": "string",
+                                "enum": ["efectivo", "tarjeta", "transferencia"],
+                                "description": "Método de pago elegido por el cliente (efectivo, tarjeta o transferencia).",
+                            },
+                            "items": {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "producto_id": {"type": "integer"},
+                                        "nombre_producto": {"type": "string", "description": "Nombre del platillo si no se conoce el ID exacto."},
+                                        "cantidad": {"type": "integer", "minimum": 1},
+                                        "notas": {"type": "string", "description": "Indicaciones de cocina (ej. sin cebolla, término medio)."},
+                                    },
+                                    "required": ["cantidad"],
+                                },
+                            },
+                        },
+                        "required": ["tipo", "cliente_nombre", "telefono", "metodo_pago", "items"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "consultar_estado_orden",
+                    "description": "Consulta el estatus en vivo de una orden en cocina usando su folio (ej. ORD-101) o teléfono del cliente.",
+                    "endpoint": {"method": "GET", "path": "/api/ai/ordenes/{folio_o_telefono}"},
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "folio_o_telefono": {
+                                "type": "string",
+                                "description": "Folio de orden (ORD-101 o 101) o número telefónico del cliente.",
+                            }
+                        },
+                        "required": ["folio_o_telefono"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "transferir_humano",
+                    "description": "Escala y transfiere la llamada a recepción cuando el cliente solicita hablar con una persona, presenta una queja, solicita evento privado o existe un problema técnico. Emite alerta urgente en el POS y devuelve el número de recepción.",
+                    "endpoint": {"method": "POST", "path": "/api/ai/transferir-humano"},
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "telefono": {"type": "string", "description": "Teléfono del cliente que llama."},
+                            "motivo": {"type": "string", "description": "Razón breve por la cual se transfiere a un humano."},
+                            "cliente_nombre": {"type": "string", "description": "Nombre del cliente si lo proporcionó."},
+                            "resumen_conversacion": {"type": "string", "description": "Contexto rápido para recepción."},
+                        },
+                        "required": ["telefono", "motivo"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+        ],
+    }
+
+
+@app.get("/api/ai/info-restaurante")
+def ai_get_info_restaurante(db: Session = Depends(get_db)):
+    """Herramienta FAQ: devuelve la base de conocimiento en vivo desde configuracion_restaurante."""
+    cfg = _get_or_init_config(db)
+    return {
+        "nombre_restaurante": cfg.nombre_restaurante,
+        "direccion_completa": cfg.direccion_completa,
+        "referencia_ubicacion": cfg.referencia_ubicacion,
+        "horarios_por_dia": cfg.horarios_por_dia,
+        "telefono_recepcion": cfg.telefono_recepcion,
+        "metodos_pago_aceptados": cfg.metodos_pago_aceptados,
+        "servicios_disponibles": cfg.servicios_disponibles,
+    }
+
+
+@app.get("/api/ai/menu")
+def ai_get_menu(db: Session = Depends(get_db)):
+    disponibles = (
+        db.query(Producto)
+        .filter(Producto.disponible == True)  # noqa: E712
+        .order_by(Producto.categoria.asc(), Producto.nombre.asc())
+        .all()
+    )
+    cfg = _get_or_init_config(db)
+    agrupado: dict[str, list[dict[str, Any]]] = {}
+    for p in disponibles:
+        agrupado.setdefault(p.categoria, []).append(
+            {
+                "id": p.id,
+                "nombre": p.nombre,
+                "descripcion": p.descripcion,
+                "precio_mxn": float(p.precio),
+            }
+        )
+    return {
+        "restaurante": cfg.nombre_restaurante,
+        "moneda": "MXN",
+        "total_disponibles": len(disponibles),
+        "horarios_por_dia": cfg.horarios_por_dia,
+        "categorias": agrupado,
+    }
+
+
+@app.get("/api/ai/disponibilidad")
+def ai_check_disponibilidad(
+    fecha_hora: str = Query(..., description="Fecha y hora ISO-8601"),
+    personas: int = Query(..., ge=1, le=20),
+    db: Session = Depends(get_db),
+):
+    mesas_libres = (
+        db.query(Mesa)
+        .filter(Mesa.estado == EstadoMesa.libre, Mesa.capacidad >= personas)
+        .order_by(Mesa.capacidad.asc(), Mesa.numero.asc())
+        .all()
+    )
+    aforo_libre_total = sum(
+        m.capacidad for m in db.query(Mesa).filter(Mesa.estado == EstadoMesa.libre).all()
+    )
+    optima = mesas_libres[0] if mesas_libres else None
+    return {
+        "disponible": optima is not None,
+        "fecha_hora_solicitada": fecha_hora,
+        "personas": personas,
+        "aforo_libre_total": aforo_libre_total,
+        "mesa_recomendada": (
+            {"id": optima.id, "numero": optima.numero, "capacidad": optima.capacidad, "zona": optima.zona}
+            if optima
+            else None
+        ),
+        "mesas_compatibles": [
+            {"id": m.id, "numero": m.numero, "capacidad": m.capacidad, "zona": m.zona}
+            for m in mesas_libres
+        ],
+    }
+
+
+@app.get("/api/ai/reservaciones/{telefono}")
+def ai_get_reservaciones_por_telefono(telefono: str, db: Session = Depends(get_db)):
+    """Herramienta Voz IA: consulta reservas activas (confirmadas/sentadas) por número telefónico."""
+    target_digits = _digits(telefono)
+    if len(target_digits) < 4:
+        raise HTTPException(status_code=400, detail="Proporciona al menos 4 dígitos del teléfono del cliente.")
+
+    reservas = (
+        db.query(Reservacion)
+        .options(joinedload(Reservacion.mesa))
+        .filter(Reservacion.estado.in_([EstadoReservacion.confirmada, EstadoReservacion.sentada]))
+        .order_by(Reservacion.fecha_hora.asc())
+        .all()
+    )
+
+    matches = []
+    for r in reservas:
+        r_digits = _digits(r.telefono)
+        if r_digits and (
+            target_digits == r_digits
+            or r_digits.endswith(target_digits)
+            or target_digits.endswith(r_digits)
+        ):
+            matches.append(_serialize_reservacion(r).model_dump(mode="json"))
+
+    return {
+        "telefono_consultado": telefono,
+        "total_activas": len(matches),
+        "reservaciones": matches,
+    }
+
+
+@app.patch("/api/ai/reservaciones/{reservacion_id}/cancelar", response_model=ReservacionOut)
+async def ai_cancelar_reservacion(
+    reservacion_id: int,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    """Herramienta Voz IA: cancela la reservación, libera la mesa a 'libre', emite WS y manda WhatsApp."""
+    return await _cancel_reservation_and_release_table(db, reservacion_id, background_tasks)
+
+
+@app.post("/api/ai/reservaciones", response_model=ReservacionOut, status_code=201)
+async def ai_create_reservacion(
+    body: ReservacionAIRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    mesa = _select_optimal_table(db, body.personas)
+    if not mesa:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Lo sentimos, por el momento no tenemos mesas libres con capacidad para {body.personas} personas.",
+        )
+
+    res = Reservacion(
+        cliente_nombre=body.cliente_nombre.strip(),
+        telefono=body.telefono.strip(),
+        fecha_hora=body.fecha_hora,
+        personas=body.personas,
+        mesa_id=mesa.id,
+        origen=OrigenReservacion.voz_ia,
+        estado=EstadoReservacion.confirmada,
+        notas=body.notas,
+        whatsapp_enviado=True,
+    )
+    mesa.estado = EstadoMesa.reservada
+    db.add(res)
+    db.commit()
+    db.refresh(res)
+    res = db.query(Reservacion).options(joinedload(Reservacion.mesa)).filter(Reservacion.id == res.id).first()
+    assert res is not None
+
+    cfg = _get_or_init_config(db)
+    ref_id = f"RES-{res.id}"
+    background_tasks.add_task(
+        _bg_send_reservation_confirmation,
+        referencia_id=ref_id,
+        cliente_nombre=res.cliente_nombre,
+        telefono=res.telefono,
+        fecha_hora_legible=res.fecha_hora.strftime("%d/%m/%Y %H:%M"),
+        personas=res.personas,
+        mesa_numero=mesa.numero,
+        restaurante=cfg.nombre_restaurante,
+    )
+
+    out = _serialize_reservacion(res)
+    await ws_manager.broadcast("nueva_reservacion", out.model_dump(mode="json"))
+    await ws_manager.broadcast("mesa_actualizada", _serialize_mesa(db, mesa).model_dump(mode="json"))
+
+    if body.registrar_llamada:
+        ll = RegistroLlamada(
+            telefono=body.telefono,
+            duracion_segundos=52,
+            intencion="Reservación",
+            herramientas_usadas=["consultar_disponibilidad", "crear_reservacion"],
+            referencia_id=ref_id,
+            whatsapp_enviado=True,
+            transcripcion=body.transcripcion or [],
+        )
+        db.add(ll)
+        db.commit()
+        db.refresh(ll)
+        await ws_manager.broadcast("nueva_llamada", RegistroLlamadaOut.model_validate(ll).model_dump(mode="json"))
+
+    await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+    return out
+
+
+@app.post("/api/ai/ordenes", response_model=OrdenOut, status_code=201)
+async def ai_create_orden(
+    body: OrdenAIRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    orden = _build_and_save_order(
+        db,
+        tipo=body.tipo,
+        mesa_id=body.mesa_id,
+        cliente_nombre=body.cliente_nombre,
+        telefono=body.telefono,
+        direccion_entrega=body.direccion_entrega,
+        metodo_pago=body.metodo_pago,
+        iva_incluido=body.iva_incluido,
+        pagada=False,
+        origen=OrigenOrden.voz_ia,
+        items=[i.model_dump() for i in body.items],
+    )
+    orden.whatsapp_enviado = True
+    db.commit()
+    db.refresh(orden)
+
+    out = _serialize_orden(orden)
+    cfg = _get_or_init_config(db)
+    resumen_items = ", ".join(f"{d.cantidad}x {d.producto_nombre}" for d in out.detalles)
+    background_tasks.add_task(
+        _bg_send_order_confirmation,
+        folio=orden.folio,
+        cliente_nombre=orden.cliente_nombre,
+        telefono=body.telefono,
+        tipo=orden.tipo.value,
+        resumen_items=resumen_items,
+        total=float(orden.total),
+        restaurante=cfg.nombre_restaurante,
+    )
+
+    await ws_manager.broadcast("nueva_orden", out.model_dump(mode="json"))
+    if orden.mesa:
+        await ws_manager.broadcast("mesa_actualizada", _serialize_mesa(db, orden.mesa).model_dump(mode="json"))
+
+    if body.registrar_llamada:
+        ll = RegistroLlamada(
+            telefono=body.telefono,
+            duracion_segundos=68,
+            intencion="Pedido Pickup" if body.tipo == TipoOrden.recoger else "Pedido Domicilio",
+            herramientas_usadas=["consultar_menu", "crear_orden"],
+            referencia_id=orden.folio,
+            whatsapp_enviado=True,
+            transcripcion=body.transcripcion or [],
+        )
+        db.add(ll)
+        db.commit()
+        db.refresh(ll)
+        await ws_manager.broadcast("nueva_llamada", RegistroLlamadaOut.model_validate(ll).model_dump(mode="json"))
+
+    await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+    return out
+
+
+@app.get("/api/ai/ordenes/{folio_o_telefono}")
+def ai_get_orden_status(folio_o_telefono: str, db: Session = Depends(get_db)):
+    raw = folio_o_telefono.strip().upper().replace("#", "")
+    digits = _digits(raw)
+
+    query = db.query(Orden).options(
+        joinedload(Orden.detalles).joinedload(DetalleOrden.producto),
+        joinedload(Orden.mesa),
+    )
+
+    orden: Optional[Orden] = None
+    if raw.startswith("ORD-"):
+        orden = query.filter(func.upper(Orden.folio) == raw).first()
+    elif digits and len(digits) <= 4:
+        orden = query.filter(func.upper(Orden.folio) == f"ORD-{digits}").first()
+
+    if not orden and digits:
+        for candidate in query.order_by(desc(Orden.created_at)).all():
+            cand_digits = _digits(candidate.telefono)
+            if cand_digits and (digits in cand_digits or cand_digits.endswith(digits)):
+                orden = candidate
+                break
+
+    if not orden:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No se encontró ninguna orden activa o reciente con la referencia '{folio_o_telefono}'.",
+        )
+
+    estado_legible = {
+        EstadoOrden.pendiente: "recibida en cocina (en espera de iniciar preparación)",
+        EstadoOrden.preparando: "en preparación en cocina",
+        EstadoOrden.lista: "lista para entrega / recoger en barra",
+        EstadoOrden.entregada: "ya entregada",
+        EstadoOrden.cancelada: "cancelada",
+    }[orden.estado]
+
+    mins = max(1, int((datetime.now(timezone.utc) - orden.created_at.replace(tzinfo=timezone.utc)).total_seconds() // 60))
+    return {
+        "encontrada": True,
+        "folio": orden.folio,
+        "cliente_nombre": orden.cliente_nombre,
+        "tipo": orden.tipo.value,
+        "estado": orden.estado.value,
+        "estado_descripcion": estado_legible,
+        "minutos_transcurridos": mins,
+        "total_mxn": float(orden.total),
+        "pagada": orden.pagada,
+        "items": [
+            {"producto": d.producto.nombre if d.producto else "", "cantidad": d.cantidad, "notas": d.notas}
+            for d in orden.detalles
+        ],
+    }
+
+
+@app.post("/api/ai/transferir-humano", response_model=TransferirHumanoResponse)
+async def ai_transferir_humano(body: TransferirHumanoRequest, db: Session = Depends(get_db)):
+    """Registra escalamiento a recepción, emite alerta urgente por WebSocket y devuelve el teléfono de recepción."""
+    cfg = _get_or_init_config(db)
+    hora_actual = datetime.now().strftime("%H:%M")
+
+    transcripcion = body.transcripcion or [
+        {"rol": "cliente", "texto": body.resumen_conversacion or body.motivo, "hora": hora_actual},
+        {
+            "rol": "tool",
+            "tool_name": "transferir_humano",
+            "texto": f"POST /api/ai/transferir-humano → Alerta urgente emitida a recepción ({cfg.telefono_recepcion}).",
+            "hora": hora_actual,
+        },
+        {
+            "rol": "ia",
+            "texto": f"Con mucho gusto, te transfiero en este momento con nuestro equipo de recepción en {cfg.nombre_restaurante}. Un segundo por favor.",
+            "hora": hora_actual,
+        },
+    ]
+
+    ll = RegistroLlamada(
+        telefono=body.telefono.strip(),
+        duracion_segundos=39,
+        intencion="Transferencia a Humano",
+        herramientas_usadas=["transferir_humano"],
+        referencia_id=None,
+        whatsapp_enviado=False,
+        escalada_humano=True,
+        transcripcion=transcripcion,
+    )
+    db.add(ll)
+    db.commit()
+    db.refresh(ll)
+
+    ll_out = RegistroLlamadaOut.model_validate(ll)
+    alerta_texto = "Llamada entrante transferida a recepción"
+
+    await ws_manager.broadcast(
+        "alerta_transferencia_humano",
+        {
+            "titulo": alerta_texto,
+            "telefono": body.telefono.strip(),
+            "cliente_nombre": body.cliente_nombre or "Cliente en línea",
+            "motivo": body.motivo,
+            "telefono_recepcion": cfg.telefono_recepcion,
+            "llamada_id": ll.id,
+        },
+    )
+    await ws_manager.broadcast("nueva_llamada", ll_out.model_dump(mode="json"))
+    await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+
+    return TransferirHumanoResponse(
+        ok=True,
+        accion="transferir_llamada",
+        telefono_recepcion=cfg.telefono_recepcion,
+        nombre_restaurante=cfg.nombre_restaurante,
+        alerta_emitida=alerta_texto,
+        llamada_id=ll.id,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Simulador de Llamada IA integrado (soporta las 9 Tools + WebSocket)
+# ---------------------------------------------------------------------------
+SPANISH_NUMBERS = {
+    "un": 1, "una": 1, "uno": 1,
+    "dos": 2, "tres": 3, "cuatro": 4, "cinco": 5,
+    "seis": 6, "siete": 7, "ocho": 8, "nueve": 9, "diez": 10,
+}
+
+PRODUCT_KEYWORDS = [
+    ("hamburguesa doble smash trufa", ["smash", "doble smash", "hamburguesa de trufa"]),
+    ("hamburguesa brasa clasica", ["hamburguesa", "hamburguesas", "burger", "burgers"]),
+    ("papas gajo trufadas", ["papas", "papa", "gajo", "trufadas"]),
+    ("tacos gobernador de camaron (3 pzas)", ["tacos gobernador", "gobernador", "camaron", "tacos de camaron"]),
+    ("tacos de rib-eye (3 pzas)", ["tacos de rib", "tacos rib", "tacos"]),
+    ("rib-eye a la parrilla 400g", ["rib-eye a la parrilla", "rib eye a la parrilla", "corte rib eye", "rib-eye", "rib eye", "ribeye"]),
+    ("arrachera nortena 300g", ["arrachera"]),
+    ("salmon al grill con esparragos", ["salmon", "salmón"]),
+    ("enchiladas suizas de pollo", ["enchiladas", "suizas"]),
+    ("guacamole tradicional", ["guacamole"]),
+    ("queso fundido con chorizo", ["queso fundido", "queso"]),
+    ("limonada mineral con hierbabuena", ["limonada", "limonadas"]),
+    ("agua de horchata artesanal", ["horchata", "horchatas"]),
+    ("cerveza artesanal pale ale", ["cerveza", "cervezas", "pale ale", "chela"]),
+    ("margarita de mezcal maracuya", ["margarita", "margaritas", "mezcal"]),
+    ("pastel de chocolate volcan", ["pastel", "volcan", "chocolate"]),
+    ("cheesecake de guayaba rosa", ["cheesecake", "guayaba"]),
+    ("churros con cajeta de celaya", ["churros", "churro", "cajeta"]),
+]
+
+
+def _extract_client_name(prompt: str, default: str = "Cliente Telefónico") -> str:
+    patterns = [
+        r"(?:a nombre de|nombre es|soy|para)\s+([A-ZÁÉÍÓÚÑ][a-záéíóúñ]+(?:\s+[A-ZÁÉÍÓÚÑ][a-záéíóúñ]+)?)",
+        r"(?:a nombre de|nombre es|soy)\s+([a-záéíóúñ]+(?:\s+[a-záéíóúñ]+)?)",
+    ]
+    blacklist = {"recoger", "llevar", "domicilio", "hoy", "manana", "mañana", "personas", "mesa", "las", "el", "la"}
+    for pat in patterns:
+        m = re.search(pat, prompt, flags=re.IGNORECASE)
+        if m:
+            cand = m.group(1).strip()
+            first = _norm(cand.split()[0])
+            if first not in blacklist and not first.isdigit():
+                return " ".join(w.capitalize() for w in cand.split()[:2])
+    return default
+
+
+def _extract_time_for_reservation(prompt: str) -> datetime:
+    now = datetime.now(timezone.utc)
+    hour = 20
+    minute = 0
+    m = re.search(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm|hrs|horas)?", prompt, flags=re.IGNORECASE)
+    if m:
+        h = int(m.group(1))
+        mins = int(m.group(2) or 0)
+        ampm = (m.group(3) or "").lower()
+        if ampm == "pm" and h < 12:
+            h += 12
+        elif ampm == "am" and h == 12:
+            h = 0
+        elif not ampm and 1 <= h <= 11:
+            h += 12
+        if 0 <= h <= 23 and 0 <= mins <= 59:
+            hour, minute = h, mins
+    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if "mañana" in prompt.lower() or "manana" in prompt.lower():
+        target += timedelta(days=1)
+    elif target <= now:
+        target = now + timedelta(hours=2)
+    return target
+
+
+def _extract_order_items(prompt: str) -> list[dict[str, Any]]:
+    norm_p = _norm(prompt)
+    found: list[dict[str, Any]] = []
+    used_canonical: set[str] = set()
+
+    notas_detectadas: list[str] = []
+    for note_pat in [
+        r"sin\s+[a-záéíóúñ]+",
+        r"termino\s+(?:medio|tres cuartos|bien cocido|rojo)",
+        r"término\s+(?:medio|tres cuartos|bien cocido|rojo)",
+        r"extra\s+[a-záéíóúñ]+",
+        r"salsa\s+aparte",
+        r"poco\s+hielo",
+    ]:
+        for nm in re.finditer(note_pat, prompt, flags=re.IGNORECASE):
+            val = nm.group(0).strip()
+            if val.lower() not in [x.lower() for x in notas_detectadas]:
+                notas_detectadas.append(val)
+    nota_str = ", ".join(notas_detectadas) if notas_detectadas else None
+
+    for canonical, keywords in PRODUCT_KEYWORDS:
+        for kw in keywords:
+            kw_norm = _norm(kw)
+            pattern = rf"(?:(\d+|un|una|uno|dos|tres|cuatro|cinco|seis|siete|ocho)\s+)?\b{re.escape(kw_norm)}\b"
+            match = re.search(pattern, norm_p)
+            if match and canonical not in used_canonical:
+                raw_qty = match.group(1)
+                if raw_qty:
+                    qty = int(raw_qty) if raw_qty.isdigit() else SPANISH_NUMBERS.get(raw_qty, 1)
+                else:
+                    qty = 1
+                used_canonical.add(canonical)
+                found.append(
+                    {
+                        "nombre_producto": canonical,
+                        "cantidad": max(1, min(qty, 20)),
+                        "notas": nota_str if len(found) == 0 else None,
+                    }
+                )
+                break
+
+    if not found:
+        found = [
+            {"nombre_producto": "Hamburguesa Brasa Clásica", "cantidad": 2, "notas": nota_str},
+            {"nombre_producto": "Papas Gajo Trufadas", "cantidad": 1, "notas": None},
+        ]
+    return found
+
+
+@app.post("/api/ai/simular-llamada", response_model=SimularLlamadaResponse)
+async def ai_simular_llamada(
+    body: SimularLlamadaRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    prompt = body.prompt.strip()
+    p_norm = _norm(prompt)
+    hora_actual = datetime.now().strftime("%H:%M")
+    cfg = _get_or_init_config(db)
+
+    transcripcion: list[dict[str, Any]] = [
+        {
+            "rol": "ia",
+            "texto": f"Gracias por llamar a {cfg.nombre_restaurante}, te atiende nuestro asistente de voz IA. ¿En qué te ayudo hoy?",
+            "hora": hora_actual,
+        },
+        {"rol": "cliente", "texto": prompt, "hora": hora_actual},
+    ]
+
+    escenario = body.escenario
+    if not escenario or escenario == "libre":
+        if any(k in p_norm for k in ["humano", "persona", "gerente", "recepcion", "encargado", "queja", "evento privado", "pasame con"]):
+            escenario = "transferir_humano"
+        elif any(k in p_norm for k in ["cancelar", "cancela"]) and any(k in p_norm for k in ["reserva", "reservacion", "mesa"]):
+            escenario = "cancelar_reservacion"
+        elif any(k in p_norm for k in ["direccion", "ubicacion", "donde estan", "estacionamiento", "wifi", "wi fi", "terraza", "horario", "horarios", "metodos de pago", "aceptan tarjeta"]):
+            escenario = "faq_restaurante"
+        elif any(k in p_norm for k in ["estado", "estatus", "como va", "consultar orden", "folio", "ord ", "ord-", "#10"]):
+            escenario = "consultar_orden"
+        elif any(k in p_norm for k in ["reservar", "reservacion", "reserva", "apartar", "mesa para", "disponibilidad"]):
+            escenario = "reservacion"
+        elif any(k in p_norm for k in ["menu", "platillos", "que tienen", "carta"]) and not any(
+            k in p_norm for k in ["pedir", "ordenar", "quiero", "dame", "mandame", "recoger", "domicilio"]
+        ):
+            escenario = "consultar_menu"
+        else:
+            escenario = "pedido_pickup"
+
+    # --- ESCENARIO 1: TRANSFERIR A HUMANO ---
+    if escenario == "transferir_humano":
+        transcripcion.append(
+            {
+                "rol": "tool",
+                "tool_name": "transferir_humano",
+                "texto": f"POST /api/ai/transferir-humano → Alerta urgente enviada a recepción ({cfg.telefono_recepcion}).",
+                "hora": hora_actual,
+            }
+        )
+        respuesta_ia = (
+            f"Con mucho gusto, te transfiero enseguida con recepción ({cfg.telefono_recepcion}) en {cfg.nombre_restaurante}. "
+            "Ya envié una alerta al panel para que tomen tu llamada."
+        )
+        transcripcion.append({"rol": "ia", "texto": respuesta_ia, "hora": hora_actual})
+
+        transfer_res = await ai_transferir_humano(
+            TransferirHumanoRequest(
+                telefono=body.telefono,
+                motivo=prompt,
+                cliente_nombre=_extract_client_name(prompt, default="Cliente en línea"),
+                resumen_conversacion=prompt,
+                transcripcion=transcripcion,
+            ),
+            db,
+        )
+        ll = db.query(RegistroLlamada).filter(RegistroLlamada.id == transfer_res.llamada_id).first()
+        assert ll is not None
+        return SimularLlamadaResponse(
+            ok=True,
+            intencion="Transferencia a Humano",
+            herramientas_usadas=["transferir_humano"],
+            referencia_id=None,
+            resumen_accion=respuesta_ia,
+            llamada=RegistroLlamadaOut.model_validate(ll),
+            datos_creados=transfer_res.model_dump(mode="json"),
+        )
+
+    # --- ESCENARIO 2: FAQ / INFORMACIÓN DEL RESTAURANTE ---
+    if escenario == "faq_restaurante":
+        info = ai_get_info_restaurante(db)
+        servicios_activos = [k.capitalize() for k, v in info["servicios_disponibles"].items() if v]
+        pagos = ", ".join(info["metodos_pago_aceptados"])
+        transcripcion.append(
+            {
+                "rol": "tool",
+                "tool_name": "consultar_info_restaurante",
+                "texto": f"GET /api/ai/info-restaurante → Datos en vivo de {info['nombre_restaurante']}.",
+                "tool_result": info,
+                "hora": hora_actual,
+            }
+        )
+        respuesta_ia = (
+            f"Estamos en {info['direccion_completa']} ({info['referencia_ubicacion']}). "
+            f"Hoy abrimos de {info['horarios_por_dia'].get('lunes', '12:30 - 22:30')} (viernes y sábado hasta 00:30). "
+            f"Contamos con: {', '.join(servicios_activos)}. Aceptamos {pagos}."
+        )
+        transcripcion.append({"rol": "ia", "texto": respuesta_ia, "hora": hora_actual})
+        ll = RegistroLlamada(
+            telefono=body.telefono,
+            duracion_segundos=38,
+            intencion="FAQ / Info Restaurante",
+            herramientas_usadas=["consultar_info_restaurante"],
+            referencia_id=None,
+            transcripcion=transcripcion,
+        )
+        db.add(ll)
+        db.commit()
+        db.refresh(ll)
+        ll_out = RegistroLlamadaOut.model_validate(ll)
+        await ws_manager.broadcast("nueva_llamada", ll_out.model_dump(mode="json"))
+        await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+        return SimularLlamadaResponse(
+            ok=True,
+            intencion="FAQ / Info Restaurante",
+            herramientas_usadas=["consultar_info_restaurante"],
+            referencia_id=None,
+            resumen_accion=respuesta_ia,
+            llamada=ll_out,
+            datos_creados=info,
+        )
+
+    # --- ESCENARIO 3: CONSULTAR Y CANCELAR RESERVACIÓN POR VOZ ---
+    if escenario == "cancelar_reservacion":
+        lookup = ai_get_reservaciones_por_telefono(body.telefono, db)
+        herramientas = ["consultar_reservacion"]
+        transcripcion.append(
+            {
+                "rol": "tool",
+                "tool_name": "consultar_reservacion",
+                "texto": f"GET /api/ai/reservaciones/{body.telefono} → {lookup['total_activas']} reserva(s) activa(s).",
+                "tool_result": lookup,
+                "hora": hora_actual,
+            }
+        )
+        if lookup["total_activas"] == 0:
+            respuesta_ia = (
+                f"No encontré ninguna reservación activa asociada al teléfono {body.telefono}. "
+                "¿Podrías confirmarme con qué número realizaste tu reserva?"
+            )
+            transcripcion.append({"rol": "ia", "texto": respuesta_ia, "hora": hora_actual})
+            ll = RegistroLlamada(
+                telefono=body.telefono,
+                duracion_segundos=32,
+                intencion="Cancelación Reservación",
+                herramientas_usadas=herramientas,
+                referencia_id=None,
+                transcripcion=transcripcion,
+            )
+            db.add(ll)
+            db.commit()
+            db.refresh(ll)
+            ll_out = RegistroLlamadaOut.model_validate(ll)
+            await ws_manager.broadcast("nueva_llamada", ll_out.model_dump(mode="json"))
+            await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+            return SimularLlamadaResponse(
+                ok=False,
+                intencion="Cancelación Reservación",
+                herramientas_usadas=herramientas,
+                referencia_id=None,
+                resumen_accion=respuesta_ia,
+                llamada=ll_out,
+                datos_creados=lookup,
+            )
+
+        target_res = lookup["reservaciones"][0]
+        canceled = await ai_cancelar_reservacion(target_res["id"], background_tasks, db)
+        herramientas.append("cancelar_reservacion")
+        ref_id = f"RES-{canceled.id}"
+        transcripcion.append(
+            {
+                "rol": "tool",
+                "tool_name": "cancelar_reservacion",
+                "texto": f"PATCH /api/ai/reservaciones/{canceled.id}/cancelar → {ref_id} cancelada, Mesa {canceled.mesa_numero} liberada + WhatsApp enviado.",
+                "tool_result": canceled.model_dump(mode="json"),
+                "hora": hora_actual,
+            }
+        )
+        respuesta_ia = (
+            f"Listo {canceled.cliente_nombre}, cancelé tu reservación {ref_id} y liberé la Mesa {canceled.mesa_numero}. "
+            "Te envié la confirmación por WhatsApp."
+        )
+        transcripcion.append({"rol": "ia", "texto": respuesta_ia, "hora": hora_actual})
+        ll = RegistroLlamada(
+            telefono=body.telefono,
+            duracion_segundos=47,
+            intencion="Cancelación Reservación",
+            herramientas_usadas=herramientas,
+            referencia_id=ref_id,
+            whatsapp_enviado=True,
+            transcripcion=transcripcion,
+        )
+        db.add(ll)
+        db.commit()
+        db.refresh(ll)
+        ll_out = RegistroLlamadaOut.model_validate(ll)
+        await ws_manager.broadcast("nueva_llamada", ll_out.model_dump(mode="json"))
+        await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+        return SimularLlamadaResponse(
+            ok=True,
+            intencion="Cancelación Reservación",
+            herramientas_usadas=herramientas,
+            referencia_id=ref_id,
+            resumen_accion=respuesta_ia,
+            llamada=ll_out,
+            datos_creados=canceled.model_dump(mode="json"),
+        )
+
+    # --- ESCENARIO 4: CONSULTAR ESTADO DE ORDEN ---
+    if escenario == "consultar_orden":
+        m_folio = re.search(r"(?:ord[-\s]?|#)(\d{2,4})", prompt, flags=re.IGNORECASE)
+        ref_lookup = f"ORD-{m_folio.group(1)}" if m_folio else body.telefono
+        herramientas = ["consultar_estado_orden"]
+        try:
+            status_data = ai_get_orden_status(ref_lookup, db)
+            transcripcion.append(
+                {
+                    "rol": "tool",
+                    "tool_name": "consultar_estado_orden",
+                    "texto": f"GET /api/ai/ordenes/{ref_lookup} → {status_data['folio']} ({status_data['estado']})",
+                    "tool_result": status_data,
+                    "hora": hora_actual,
+                }
+            )
+            respuesta_ia = (
+                f"Tu orden {status_data['folio']} a nombre de {status_data['cliente_nombre']} "
+                f"está actualmente {status_data['estado_descripcion']} (lleva {status_data['minutos_transcurridos']} min) "
+                f"por un total de ${status_data['total_mxn']:.2f} MXN."
+            )
+            transcripcion.append({"rol": "ia", "texto": respuesta_ia, "hora": hora_actual})
+
+            ll = RegistroLlamada(
+                telefono=body.telefono,
+                duracion_segundos=34,
+                intencion="Consulta Estado Orden",
+                herramientas_usadas=herramientas,
+                referencia_id=status_data["folio"],
+                transcripcion=transcripcion,
+            )
+            db.add(ll)
+            db.commit()
+            db.refresh(ll)
+            ll_out = RegistroLlamadaOut.model_validate(ll)
+            await ws_manager.broadcast("nueva_llamada", ll_out.model_dump(mode="json"))
+            await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+            return SimularLlamadaResponse(
+                ok=True,
+                intencion="Consulta Estado Orden",
+                herramientas_usadas=herramientas,
+                referencia_id=status_data["folio"],
+                resumen_accion=respuesta_ia,
+                llamada=ll_out,
+                datos_creados=status_data,
+            )
+        except HTTPException as exc:
+            transcripcion.append(
+                {
+                    "rol": "tool",
+                    "tool_name": "consultar_estado_orden",
+                    "texto": f"GET /api/ai/ordenes/{ref_lookup} → 404 ({exc.detail})",
+                    "hora": hora_actual,
+                }
+            )
+            respuesta_ia = (
+                f"No localicé la orden {ref_lookup} en cocina. "
+                "¿Podrías confirmarme el folio correcto (por ejemplo ORD-101) o el teléfono con el que ordenaste?"
+            )
+            transcripcion.append({"rol": "ia", "texto": respuesta_ia, "hora": hora_actual})
+            ll = RegistroLlamada(
+                telefono=body.telefono,
+                duracion_segundos=28,
+                intencion="Consulta Estado Orden",
+                herramientas_usadas=herramientas,
+                referencia_id=ref_lookup,
+                transcripcion=transcripcion,
+            )
+            db.add(ll)
+            db.commit()
+            db.refresh(ll)
+            ll_out = RegistroLlamadaOut.model_validate(ll)
+            await ws_manager.broadcast("nueva_llamada", ll_out.model_dump(mode="json"))
+            await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+            return SimularLlamadaResponse(
+                ok=False,
+                intencion="Consulta Estado Orden",
+                herramientas_usadas=herramientas,
+                referencia_id=None,
+                resumen_accion=respuesta_ia,
+                llamada=ll_out,
+                datos_creados=None,
+            )
+
+    # --- ESCENARIO 5: CONSULTAR MENÚ ---
+    if escenario == "consultar_menu":
+        menu_data = ai_get_menu(db)
+        herramientas = ["consultar_menu"]
+        cats = ", ".join(menu_data["categorias"].keys())
+        transcripcion.append(
+            {
+                "rol": "tool",
+                "tool_name": "consultar_menu",
+                "texto": f"GET /api/ai/menu → {menu_data['total_disponibles']} platillos disponibles en {len(menu_data['categorias'])} categorías.",
+                "hora": hora_actual,
+            }
+        )
+        respuesta_ia = (
+            f"Hoy contamos con {menu_data['total_disponibles']} platillos y bebidas disponibles en: {cats}. "
+            "Te recomiendo la Hamburguesa Brasa Clásica ($195 MXN) y los Tacos de Rib-Eye ($245 MXN)."
+        )
+        transcripcion.append({"rol": "ia", "texto": respuesta_ia, "hora": hora_actual})
+        ll = RegistroLlamada(
+            telefono=body.telefono,
+            duracion_segundos=41,
+            intencion="Consulta Menú",
+            herramientas_usadas=herramientas,
+            referencia_id=None,
+            transcripcion=transcripcion,
+        )
+        db.add(ll)
+        db.commit()
+        db.refresh(ll)
+        ll_out = RegistroLlamadaOut.model_validate(ll)
+        await ws_manager.broadcast("nueva_llamada", ll_out.model_dump(mode="json"))
+        await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+        return SimularLlamadaResponse(
+            ok=True,
+            intencion="Consulta Menú",
+            herramientas_usadas=herramientas,
+            referencia_id=None,
+            resumen_accion=respuesta_ia,
+            llamada=ll_out,
+            datos_creados=menu_data,
+        )
+
+    # --- ESCENARIO 6: CREAR RESERVACIÓN ---
+    if escenario == "reservacion":
+        m_pers = re.search(r"(\d+|un|una|dos|tres|cuatro|cinco|seis|siete|ocho)\s*(?:personas?|comensales?|lugares?)", p_norm)
+        if m_pers:
+            raw_p = m_pers.group(1)
+            personas = int(raw_p) if raw_p.isdigit() else SPANISH_NUMBERS.get(raw_p, 4)
+        else:
+            personas = 4
+        personas = max(1, min(personas, 12))
+        fecha_hora = _extract_time_for_reservation(prompt)
+        cliente = _extract_client_name(prompt, default="Laura Sánchez")
+        notas = "Preferencia Terraza" if "terraza" in p_norm else ("Celebración especial" if "cumple" in p_norm or "aniversario" in p_norm else "Reservada vía RestoVoice AI")
+
+        disp = ai_check_disponibilidad(fecha_hora.isoformat(), personas, db)
+        herramientas = ["consultar_disponibilidad"]
+        transcripcion.append(
+            {
+                "rol": "tool",
+                "tool_name": "consultar_disponibilidad",
+                "texto": (
+                    f"GET /api/ai/disponibilidad → Mesa {disp['mesa_recomendada']['numero']} ({disp['mesa_recomendada']['zona']}) libre."
+                    if disp["disponible"]
+                    else "GET /api/ai/disponibilidad → Sin mesas libres para ese tamaño de grupo."
+                ),
+                "tool_result": disp,
+                "hora": hora_actual,
+            }
+        )
+
+        if not disp["disponible"]:
+            respuesta_ia = (
+                f"Disculpa {cliente}, en este momento no tenemos mesas libres con capacidad para {personas} personas. "
+                "¿Te gustaría que te transfiera con recepción para lista de espera?"
+            )
+            transcripcion.append({"rol": "ia", "texto": respuesta_ia, "hora": hora_actual})
+            ll = RegistroLlamada(
+                telefono=body.telefono,
+                duracion_segundos=44,
+                intencion="Reservación",
+                herramientas_usadas=herramientas,
+                referencia_id=None,
+                transcripcion=transcripcion,
+            )
+            db.add(ll)
+            db.commit()
+            db.refresh(ll)
+            ll_out = RegistroLlamadaOut.model_validate(ll)
+            await ws_manager.broadcast("nueva_llamada", ll_out.model_dump(mode="json"))
+            await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+            return SimularLlamadaResponse(
+                ok=False,
+                intencion="Reservación",
+                herramientas_usadas=herramientas,
+                referencia_id=None,
+                resumen_accion=respuesta_ia,
+                llamada=ll_out,
+                datos_creados=disp,
+            )
+
+        res_out = await ai_create_reservacion(
+            ReservacionAIRequest(
+                cliente_nombre=cliente,
+                telefono=body.telefono,
+                fecha_hora=fecha_hora,
+                personas=personas,
+                notas=notas,
+                registrar_llamada=False,
+            ),
+            background_tasks,
+            db,
+        )
+        herramientas.append("crear_reservacion")
+        ref_id = f"RES-{res_out.id}"
+        transcripcion.append(
+            {
+                "rol": "tool",
+                "tool_name": "crear_reservacion",
+                "texto": f"POST /api/ai/reservaciones → {ref_id} confirmada en Mesa {res_out.mesa_numero} ({res_out.mesa_zona}) + WhatsApp enviado.",
+                "tool_result": res_out.model_dump(mode="json"),
+                "hora": hora_actual,
+            }
+        )
+        hora_legible = fecha_hora.strftime("%H:%M")
+        respuesta_ia = (
+            f"¡Listo {cliente}! Queda confirmada tu reservación {ref_id} para {personas} personas hoy a las {hora_legible} "
+            f"en la Mesa {res_out.mesa_numero} ({res_out.mesa_zona}). Te envié la confirmación por WhatsApp."
+        )
+        transcripcion.append({"rol": "ia", "texto": respuesta_ia, "hora": hora_actual})
+
+        ll = RegistroLlamada(
+            telefono=body.telefono,
+            duracion_segundos=56,
+            intencion="Reservación",
+            herramientas_usadas=herramientas,
+            referencia_id=ref_id,
+            whatsapp_enviado=True,
+            transcripcion=transcripcion,
+        )
+        db.add(ll)
+        db.commit()
+        db.refresh(ll)
+        ll_out = RegistroLlamadaOut.model_validate(ll)
+        await ws_manager.broadcast("nueva_llamada", ll_out.model_dump(mode="json"))
+        await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+        return SimularLlamadaResponse(
+            ok=True,
+            intencion="Reservación",
+            herramientas_usadas=herramientas,
+            referencia_id=ref_id,
+            resumen_accion=respuesta_ia,
+            llamada=ll_out,
+            datos_creados=res_out.model_dump(mode="json"),
+        )
+
+    # --- ESCENARIO 7: PEDIDO PICKUP O DOMICILIO ---
+    tipo_orden = TipoOrden.domicilio if any(k in p_norm for k in ["domicilio", "enviar", "casa", "entrega"]) else TipoOrden.recoger
+    cliente = _extract_client_name(prompt, default="Carlos Vega")
+    items = _extract_order_items(prompt)
+    direccion = "Av. Álvaro Obregón 142, Roma Norte" if tipo_orden == TipoOrden.domicilio else None
+
+    herramientas = ["consultar_menu"]
+    transcripcion.append(
+        {
+            "rol": "tool",
+            "tool_name": "consultar_menu",
+            "texto": f"GET /api/ai/menu → Verificando disponibilidad de {len(items)} artículo(s).",
+            "hora": hora_actual,
+        }
+    )
+
+    try:
+        orden_out = await ai_create_orden(
+            OrdenAIRequest(
+                tipo=tipo_orden,
+                cliente_nombre=cliente,
+                telefono=body.telefono,
+                direccion_entrega=direccion,
+                items=items,
+                registrar_llamada=False,
+            ),
+            background_tasks,
+            db,
+        )
+    except HTTPException as exc:
+        transcripcion.append(
+            {
+                "rol": "tool",
+                "tool_name": "crear_orden",
+                "texto": f"POST /api/ai/ordenes → Rechazado: {exc.detail}",
+                "hora": hora_actual,
+            }
+        )
+        respuesta_ia = (
+            f"Una disculpa {cliente}: {exc.detail} "
+            "¿Deseas sustituirlo por nuestra Arrachera Norteña 300g o los Tacos de Rib-Eye?"
+        )
+        transcripcion.append({"rol": "ia", "texto": respuesta_ia, "hora": hora_actual})
+        ll = RegistroLlamada(
+            telefono=body.telefono,
+            duracion_segundos=49,
+            intencion="Pedido Pickup" if tipo_orden == TipoOrden.recoger else "Pedido Domicilio",
+            herramientas_usadas=herramientas + ["crear_orden"],
+            referencia_id=None,
+            transcripcion=transcripcion,
+        )
+        db.add(ll)
+        db.commit()
+        db.refresh(ll)
+        ll_out = RegistroLlamadaOut.model_validate(ll)
+        await ws_manager.broadcast("nueva_llamada", ll_out.model_dump(mode="json"))
+        await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+        return SimularLlamadaResponse(
+            ok=False,
+            intencion=ll.intencion,
+            herramientas_usadas=ll.herramientas_usadas,
+            referencia_id=None,
+            resumen_accion=respuesta_ia,
+            llamada=ll_out,
+            datos_creados=None,
+        )
+
+    herramientas.append("crear_orden")
+    resumen_items = ", ".join(f"{d.cantidad}x {d.producto_nombre}" for d in orden_out.detalles)
+    transcripcion.append(
+        {
+            "rol": "tool",
+            "tool_name": "crear_orden",
+            "texto": f"POST /api/ai/ordenes → {orden_out.folio} enviada a cocina (${orden_out.total:.2f} MXN) + WhatsApp enviado.",
+            "tool_result": orden_out.model_dump(mode="json"),
+            "hora": hora_actual,
+        }
+    )
+    modalidad_txt = "para recoger en barra" if tipo_orden == TipoOrden.recoger else "a domicilio"
+    respuesta_ia = (
+        f"¡Perfecto {cliente}! Registré tu orden {orden_out.folio} {modalidad_txt} con {resumen_items}. "
+        f"El total con IVA es de ${orden_out.total:.2f} MXN, ya está en cocina y te envié la confirmación por WhatsApp."
+    )
+    transcripcion.append({"rol": "ia", "texto": respuesta_ia, "hora": hora_actual})
+
+    ll = RegistroLlamada(
+        telefono=body.telefono,
+        duracion_segundos=64,
+        intencion="Pedido Pickup" if tipo_orden == TipoOrden.recoger else "Pedido Domicilio",
+        herramientas_usadas=herramientas,
+        referencia_id=orden_out.folio,
+        whatsapp_enviado=True,
+        transcripcion=transcripcion,
+    )
+    db.add(ll)
+    db.commit()
+    db.refresh(ll)
+    ll_out = RegistroLlamadaOut.model_validate(ll)
+    await ws_manager.broadcast("nueva_llamada", ll_out.model_dump(mode="json"))
+    await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+
+    return SimularLlamadaResponse(
+        ok=True,
+        intencion=ll.intencion,
+        herramientas_usadas=herramientas,
+        referencia_id=orden_out.folio,
+        resumen_accion=respuesta_ia,
+        llamada=ll_out,
+        datos_creados=orden_out.model_dump(mode="json"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Adaptador Webhook Unificado para Vapi.ai (Tool Calls + End-of-Call Report)
+# ---------------------------------------------------------------------------
+def _convert_vapi_messages(raw_messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Convierte artifact.messages de Vapi al formato de transcripción chat del POS."""
+    transcript: list[dict[str, Any]] = []
+    tools_used: list[str] = []
+    hora_default = datetime.now().strftime("%H:%M")
+
+    for m in raw_messages or []:
+        role = str(m.get("role") or "").lower()
+        if role == "system":
+            continue
+
+        ts = m.get("time")
+        hora = hora_default
+        if isinstance(ts, (int, float)) and ts > 1_000_000_000:
+            try:
+                dt = datetime.fromtimestamp(ts / 1000.0 if ts > 1e11 else ts)
+                hora = dt.strftime("%H:%M")
+            except Exception:
+                pass
+
+        if role in ("user", "customer"):
+            txt = str(m.get("message") or m.get("content") or "").strip()
+            if txt:
+                transcript.append({"rol": "cliente", "texto": txt, "hora": hora})
+        elif role in ("bot", "assistant"):
+            txt = str(m.get("message") or m.get("content") or "").strip()
+            if txt:
+                transcript.append({"rol": "ia", "texto": txt, "hora": hora})
+        elif role in ("tool_calls", "tool-calls"):
+            for tc in m.get("toolCalls") or []:
+                fn_name = (tc.get("function") or {}).get("name") or tc.get("name") or "tool"
+                if fn_name not in tools_used:
+                    tools_used.append(fn_name)
+                transcript.append(
+                    {
+                        "rol": "tool",
+                        "tool_name": fn_name,
+                        "texto": f"Herramienta ejecutada: {fn_name}",
+                        "hora": hora,
+                    }
+                )
+        elif role in ("tool_call_result", "tool"):
+            fn_name = str(m.get("name") or "tool")
+            if fn_name not in tools_used and fn_name != "tool":
+                tools_used.append(fn_name)
+
+    return transcript, tools_used
+
+
+def _infer_vapi_intent(tools_used: list[str], fallback: str = "Llamada Telefónica IA") -> str:
+    if "transferir_humano" in tools_used:
+        return "Transferencia a Humano"
+    if "crear_orden" in tools_used:
+        return "Pedido Telefónico IA"
+    if "cancelar_reservacion" in tools_used:
+        return "Cancelación Reservación"
+    if "crear_reservacion" in tools_used:
+        return "Reservación"
+    if "consultar_estado_orden" in tools_used:
+        return "Consulta Estado Orden"
+    if "consultar_info_restaurante" in tools_used:
+        return "FAQ / Info Restaurante"
+    if "consultar_menu" in tools_used:
+        return "Consulta Menú"
+    return fallback
+
+
+@app.post("/api/ai/vapi-webhook")
+async def vapi_unified_webhook(
+    payload: dict[str, Any],
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    """Recibe `tool-calls` y `end-of-call-report` nativos de Vapi.ai."""
+    import json as _json
+
+    message = payload.get("message", payload)
+    msg_type = str(message.get("type") or "").lower()
+    caller_phone = (
+        message.get("call", {}).get("customer", {}).get("number")
+        or payload.get("call", {}).get("customer", {}).get("number")
+        or "+52 55 0000 0000"
+    )
+    artifact = message.get("artifact") or {}
+    live_transcript, live_tools = _convert_vapi_messages(artifact.get("messages") or [])
+
+    # --- A) REPORTE FINAL DE LLAMADA (guarda conversación completa y duración exacta) ---
+    if msg_type == "end-of-call-report":
+        dur = int(
+            round(
+                float(
+                    message.get("durationSeconds")
+                    or message.get("call", {}).get("durationSeconds")
+                    or 45
+                )
+            )
+        )
+        dur = max(1, dur)
+
+        if not live_transcript and message.get("transcript"):
+            live_transcript = [
+                {"rol": "ia", "texto": str(message.get("transcript")), "hora": datetime.now().strftime("%H:%M")}
+            ]
+
+        # Buscar si ya se creó un RegistroLlamada en los últimos 10 min durante esta misma llamada
+        cutoff = datetime.now(timezone.utc) - timedelta(minutes=10)
+        recent_calls = (
+            db.query(RegistroLlamada)
+            .filter(RegistroLlamada.created_at >= cutoff)
+            .order_by(desc(RegistroLlamada.created_at))
+            .all()
+        )
+        caller_digits = _digits(caller_phone)
+        existing_call: Optional[RegistroLlamada] = None
+        for rc in recent_calls:
+            rc_digits = _digits(rc.telefono)
+            if caller_digits and rc_digits and (
+                rc_digits == caller_digits or rc_digits.endswith(caller_digits[-10:]) or caller_digits.endswith(rc_digits[-10:])
+            ):
+                existing_call = rc
+                break
+            # Si la orden se creó con teléfono dictado distinto al caller ID, empatar por la llamada más reciente con transcripción vacía
+            if not rc.transcripcion and rc.created_at >= datetime.now(timezone.utc) - timedelta(minutes=5):
+                existing_call = rc
+                break
+
+        if existing_call:
+            existing_call.duracion_segundos = dur
+            if live_transcript:
+                existing_call.transcripcion = live_transcript
+            merged_tools = list(dict.fromkeys([*(existing_call.herramientas_usadas or []), *live_tools]))
+            existing_call.herramientas_usadas = merged_tools
+            db.commit()
+            db.refresh(existing_call)
+            ll_out = RegistroLlamadaOut.model_validate(existing_call)
+        else:
+            ll = RegistroLlamada(
+                telefono=str(caller_phone),
+                duracion_segundos=dur,
+                intencion=_infer_vapi_intent(live_tools),
+                herramientas_usadas=live_tools,
+                referencia_id=None,
+                whatsapp_enviado=False,
+                escalada_humano=("transferir_humano" in live_tools),
+                transcripcion=live_transcript,
+            )
+            db.add(ll)
+            db.commit()
+            db.refresh(ll)
+            ll_out = RegistroLlamadaOut.model_validate(ll)
+
+        await ws_manager.broadcast("nueva_llamada", ll_out.model_dump(mode="json"))
+        await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+        return {"ok": True, "llamada_id": ll_out.id}
+
+    # --- B) TOOL CALLS EN VIVO ---
+    tool_calls = (
+        message.get("toolCallList")
+        or message.get("toolCalls")
+        or [t.get("toolCall", t) for t in message.get("toolWithToolCallList", [])]
+    )
+    if not tool_calls:
+        return {"ok": True}
+
+    results: list[dict[str, Any]] = []
+    for tc in tool_calls:
+        tc_id = tc.get("id") or "call_0"
+        fn = tc.get("function", tc)
+        name = fn.get("name") or tc.get("name") or ""
+        raw_args = fn.get("arguments", tc.get("arguments", {}))
+        if isinstance(raw_args, str):
+            try:
+                args = _json.loads(raw_args) if raw_args.strip() else {}
+            except Exception:
+                args = {}
+        else:
+            args = raw_args or {}
+
+        try:
+            if name == "consultar_info_restaurante":
+                res_data: Any = ai_get_info_restaurante(db)
+            elif name == "consultar_menu":
+                res_data = ai_get_menu(db)
+            elif name == "consultar_disponibilidad":
+                res_data = ai_check_disponibilidad(
+                    fecha_hora=str(args.get("fecha_hora") or datetime.now(timezone.utc).isoformat()),
+                    personas=int(args.get("personas") or 2),
+                    db=db,
+                )
+            elif name == "crear_reservacion":
+                req = ReservacionAIRequest(
+                    cliente_nombre=str(args.get("cliente_nombre") or "Cliente Telefónico"),
+                    telefono=str(args.get("telefono") or caller_phone),
+                    fecha_hora=datetime.fromisoformat(
+                        str(args.get("fecha_hora") or (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()).replace("Z", "+00:00")
+                    ),
+                    personas=int(args.get("personas") or 2),
+                    notas=args.get("notas"),
+                    registrar_llamada=True,
+                    transcripcion=live_transcript or None,
+                )
+                res_data = (await ai_create_reservacion(req, background_tasks, db)).model_dump(mode="json")
+            elif name == "consultar_reservacion":
+                res_data = ai_get_reservaciones_por_telefono(str(args.get("telefono") or caller_phone), db)
+            elif name == "cancelar_reservacion":
+                res_data = (await ai_cancelar_reservacion(int(args["reservacion_id"]), background_tasks, db)).model_dump(mode="json")
+            elif name == "crear_orden":
+                raw_mp = str(args.get("metodo_pago") or "pendiente").strip().lower()
+                mp_enum = MetodoPago(raw_mp) if raw_mp in {"efectivo", "tarjeta", "transferencia", "pendiente"} else MetodoPago.pendiente
+                req_ord = OrdenAIRequest(
+                    tipo=TipoOrden(str(args.get("tipo") or "recoger")),
+                    cliente_nombre=str(args.get("cliente_nombre") or "Cliente Telefónico"),
+                    telefono=str(args.get("telefono") or caller_phone),
+                    direccion_entrega=args.get("direccion_entrega"),
+                    metodo_pago=mp_enum,
+                    items=args.get("items") or [],
+                    registrar_llamada=True,
+                    transcripcion=live_transcript or None,
+                )
+                res_data = (await ai_create_orden(req_ord, background_tasks, db)).model_dump(mode="json")
+            elif name == "consultar_estado_orden":
+                res_data = ai_get_orden_status(str(args.get("folio_o_telefono") or caller_phone), db)
+            elif name == "transferir_humano":
+                req_tr = TransferirHumanoRequest(
+                    telefono=str(args.get("telefono") or caller_phone),
+                    motivo=str(args.get("motivo") or "Solicitud del cliente"),
+                    cliente_nombre=args.get("cliente_nombre"),
+                    resumen_conversacion=args.get("resumen_conversacion"),
+                    transcripcion=live_transcript or None,
+                )
+                res_data = (await ai_transferir_humano(req_tr, db)).model_dump(mode="json")
+            else:
+                res_data = {"error": f"Herramienta desconocida: {name}"}
+
+            results.append({"toolCallId": tc_id, "result": _json.dumps(res_data, ensure_ascii=False)})
+        except HTTPException as exc:
+            results.append({"toolCallId": tc_id, "result": _json.dumps({"error": exc.detail}, ensure_ascii=False)})
+        except Exception as exc:
+            results.append({"toolCallId": tc_id, "result": _json.dumps({"error": str(exc)}, ensure_ascii=False)})
+
+    return {"results": results}
+
+
+# ---------------------------------------------------------------------------
+# Servir Frontend Angular compilado en producción (1 solo servicio en la nube)
+# ---------------------------------------------------------------------------
+import os as _os
+from pathlib import Path as _Path
+from fastapi.responses import FileResponse as _FileResponse
+
+
+def _find_frontend_dist() -> Optional[_Path]:
+    env_dir = _os.getenv("FRONTEND_DIST_DIR", "").strip()
+    candidates = []
+    if env_dir:
+        candidates.append(_Path(env_dir))
+    base = _Path(__file__).resolve().parent
+    candidates.extend([
+        base / "static",
+        base.parent / "frontend" / "dist" / "restovoice" / "browser",
+    ])
+    for path in candidates:
+        if (path / "index.html").is_file():
+            return path
+    return None
+
+
+FRONTEND_DIST = _find_frontend_dist()
+
+if FRONTEND_DIST is not None:
+    @app.get("/", include_in_schema=False)
+    def serve_spa_root():
+        return _FileResponse(FRONTEND_DIST / "index.html")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa_assets(full_path: str):
+        if full_path.startswith(("api/", "ws/", "docs", "redoc", "openapi.json")):
+            raise HTTPException(status_code=404, detail="Not Found")
+        candidate = (FRONTEND_DIST / full_path).resolve()
+        if str(candidate).startswith(str(FRONTEND_DIST.resolve())) and candidate.is_file():
+            return _FileResponse(candidate)
+        return _FileResponse(FRONTEND_DIST / "index.html")
+
+

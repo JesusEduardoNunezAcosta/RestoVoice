@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: restovoice-ai-pos
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATABASE_URL
+        value: sqlite:///./restovoice.db
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_WHATSAPP_FROM
+        value: whatsapp:+17372508034
+      - key: TWILIO_SMS_FROM
+        sync: false
+      - key: TWILIO_TEST_RECIPIENT
+        sync: false
+      - key: TWILIO_TRIAL_SMS_TEMPLATE
+        value: sms_appointment_reminders

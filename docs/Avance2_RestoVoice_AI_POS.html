@@ -1,0 +1,1033 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <title>Avance 2 — RestoVoice AI + POS</title>
+  <style>
+    @page {
+      size: letter;
+      margin: 18mm 18mm 20mm 18mm;
+      @bottom-left {
+        content: "RestoVoice AI + POS · Desarrollo, implementación y pruebas iniciales";
+        font-family: 'Segoe UI', Inter, Arial, sans-serif;
+        font-size: 8.5pt;
+        color: #64748b;
+      }
+      @bottom-right {
+        content: "Página " counter(page) " de " counter(pages);
+        font-family: 'Segoe UI', Inter, Arial, sans-serif;
+        font-size: 8.5pt;
+        color: #475569;
+        font-weight: 600;
+      }
+    }
+    @page :first {
+      margin: 0;
+      @bottom-left { content: none; }
+      @bottom-right { content: none; }
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      font-family: 'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, sans-serif;
+      color: #1e293b;
+      font-size: 10pt;
+      line-height: 1.55;
+      margin: 0;
+      padding: 0;
+      background: #ffffff;
+    }
+
+    /* COVER PAGE */
+    .cover {
+      width: 100%;
+      height: 279.4mm;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      background: #ffffff;
+      page-break-after: always;
+      position: relative;
+      overflow: hidden;
+    }
+    .cover-top-band {
+      background: linear-gradient(135deg, #0f172a 0%, #1e293b 65%, #312e81 100%);
+      color: #ffffff;
+      padding: 26mm 22mm 22mm 22mm;
+      position: relative;
+    }
+    .cover-pill {
+      display: inline-block;
+      background: rgba(99, 102, 241, 0.25);
+      border: 1px solid rgba(165, 180, 252, 0.45);
+      color: #e0e7ff;
+      font-size: 9pt;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      padding: 5px 14px;
+      border-radius: 999px;
+      margin-bottom: 16px;
+    }
+    .cover-title {
+      font-size: 30pt;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      margin: 0 0 10px 0;
+      line-height: 1.12;
+    }
+    .cover-subtitle {
+      font-size: 13pt;
+      color: #cbd5e1;
+      font-weight: 400;
+      margin: 0;
+      max-width: 92%;
+      line-height: 1.45;
+    }
+    .cover-body {
+      padding: 16mm 22mm;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .cover-stage-box {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      padding: 14px 18px;
+      border-radius: 0 10px 10px 0;
+      margin-bottom: 24px;
+    }
+    .cover-stage-box .label {
+      font-size: 8.5pt;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: #4f46e5;
+      margin-bottom: 4px;
+    }
+    .cover-stage-box .value {
+      font-size: 14pt;
+      font-weight: 700;
+      color: #0f172a;
+    }
+    .cover-meta {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 8px;
+    }
+    .cover-meta td {
+      padding: 11px 14px;
+      border-bottom: 1px solid #e2e8f0;
+      vertical-align: top;
+      font-size: 10.5pt;
+    }
+    .cover-meta td.k {
+      width: 34%;
+      font-weight: 700;
+      color: #475569;
+      text-transform: uppercase;
+      font-size: 8.5pt;
+      letter-spacing: 0.05em;
+      padding-top: 13px;
+    }
+    .cover-meta td.v {
+      color: #0f172a;
+      font-weight: 500;
+    }
+    .placeholder-hint {
+      color: #64748b;
+      font-style: italic;
+      font-size: 9.5pt;
+    }
+    .cover-footer {
+      border-top: 1px solid #e2e8f0;
+      padding-top: 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 9pt;
+      color: #64748b;
+    }
+    .cover-badges {
+      display: flex;
+      gap: 8px;
+    }
+    .cover-badge {
+      background: #f1f5f9;
+      border: 1px solid #cbd5e1;
+      color: #334155;
+      padding: 3px 9px;
+      border-radius: 6px;
+      font-size: 8pt;
+      font-weight: 600;
+    }
+
+    /* CONTENT SECTIONS */
+    h1 {
+      font-size: 16pt;
+      font-weight: 800;
+      color: #0f172a;
+      border-bottom: 2px solid #0f172a;
+      padding-bottom: 6px;
+      margin: 22px 0 12px 0;
+      page-break-after: avoid;
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+    }
+    h1 .sec-num {
+      color: #4f46e5;
+      font-size: 14pt;
+    }
+    h2 {
+      font-size: 12pt;
+      font-weight: 700;
+      color: #1e293b;
+      margin: 16px 0 8px 0;
+      page-break-after: avoid;
+    }
+    h3 {
+      font-size: 10.5pt;
+      font-weight: 700;
+      color: #334155;
+      margin: 12px 0 6px 0;
+      page-break-after: avoid;
+    }
+    p {
+      margin: 0 0 9px 0;
+      text-align: justify;
+    }
+    ul, ol {
+      margin: 4px 0 10px 0;
+      padding-left: 20px;
+    }
+    li {
+      margin-bottom: 4px;
+    }
+
+    .page-break { page-break-before: always; }
+    .avoid-break { break-inside: avoid; page-break-inside: avoid; }
+
+    /* TABLES */
+    table.data-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 8px 0 12px 0;
+      font-size: 8.7pt;
+    }
+    table.data-table tr {
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+    table.data-table th {
+      background: #0f172a;
+      color: #ffffff;
+      text-align: left;
+      padding: 6px 9px;
+      font-weight: 600;
+      font-size: 8.3pt;
+      letter-spacing: 0.02em;
+    }
+    table.data-table td {
+      padding: 5.5px 9px;
+      border: 1px solid #e2e8f0;
+      vertical-align: top;
+      line-height: 1.42;
+    }
+    table.data-table tr:nth-child(even) td {
+      background: #f8fafc;
+    }
+
+    /* CODE BLOCKS */
+    pre {
+      background: #0f172a;
+      color: #e2e8f0;
+      padding: 11px 14px;
+      border-radius: 8px;
+      font-family: 'Cascadia Code', Consolas, 'Courier New', monospace;
+      font-size: 8pt;
+      line-height: 1.45;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      margin: 8px 0 12px 0;
+      border: 1px solid #1e293b;
+    }
+    code {
+      font-family: 'Cascadia Code', Consolas, monospace;
+      background: #f1f5f9;
+      color: #3730a3;
+      padding: 1px 4px;
+      border-radius: 4px;
+      font-size: 8.8pt;
+    }
+    pre code {
+      background: transparent;
+      color: inherit;
+      padding: 0;
+      font-size: inherit;
+    }
+
+    /* CALLOUTS */
+    .callout {
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-left: 4px solid #6366f1;
+      border-radius: 6px;
+      padding: 10px 14px;
+      margin: 10px 0 14px 0;
+      font-size: 9.3pt;
+    }
+    .callout.success { border-left-color: #10b981; background: #ecfdf5; border-color: #a7f3d0; }
+    .callout.warn { border-left-color: #f59e0b; background: #fffbeb; border-color: #fde68a; }
+
+    /* FIGURES / SCREENSHOTS */
+    figure {
+      margin: 8px 0 12px 0;
+      padding: 6px;
+      border: 1px solid #cbd5e1;
+      border-radius: 9px;
+      background: #f8fafc;
+      text-align: center;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+    figure img {
+      max-width: 100%;
+      max-height: 98mm;
+      width: auto;
+      height: auto;
+      border-radius: 5px;
+      border: 1px solid #e2e8f0;
+      display: block;
+      margin: 0 auto;
+    }
+    figcaption {
+      font-size: 8.5pt;
+      color: #475569;
+      margin-top: 7px;
+      font-style: italic;
+      text-align: left;
+      padding: 0 4px;
+    }
+    figcaption strong { color: #0f172a; font-style: normal; }
+
+    /* TEST CARDS */
+    .test-header {
+      background: linear-gradient(90deg, #0f172a 0%, #312e81 100%);
+      color: #ffffff;
+      padding: 9px 14px;
+      border-radius: 8px 8px 0 0;
+      font-weight: 700;
+      font-size: 10.5pt;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-top: 14px;
+      page-break-after: avoid;
+    }
+    .badge-pass {
+      background: #10b981;
+      color: #ffffff;
+      font-size: 8pt;
+      font-weight: 700;
+      padding: 2px 9px;
+      border-radius: 999px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .test-box {
+      border: 1px solid #cbd5e1;
+      border-top: none;
+      border-radius: 0 0 8px 8px;
+      padding: 9px 12px;
+      margin-bottom: 10px;
+      background: #ffffff;
+      font-size: 9.2pt;
+      line-height: 1.45;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+    .test-box p { margin: 0 0 6px 0; }
+    .test-box p:last-child { margin-bottom: 0; }
+
+    /* PROGRESS BAR */
+    .progress-wrap {
+      background: #f8fafc;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin: 10px 0 14px 0;
+    }
+    .progress-track {
+      width: 100%;
+      height: 16px;
+      background: #e2e8f0;
+      border-radius: 999px;
+      overflow: hidden;
+      margin: 8px 0;
+    }
+    .progress-fill {
+      width: 85%;
+      height: 100%;
+      background: linear-gradient(90deg, #4f46e5 0%, #10b981 100%);
+      border-radius: 999px;
+    }
+    .status-pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 7.8pt;
+      font-weight: 700;
+    }
+    .st-done { background: #dcfce7; color: #166534; }
+    .st-wip { background: #fef3c7; color: #92400e; }
+    .st-todo { background: #f1f5f9; color: #475569; }
+
+    .svg-box {
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      padding: 10px;
+      background: #ffffff;
+      margin: 10px 0 14px 0;
+      text-align: center;
+      break-inside: avoid;
+    }
+  </style>
+</head>
+<body>
+
+  <!-- ===================== 1. PORTADA ===================== -->
+  <section class="cover">
+    <div class="cover-top-band">
+      <div class="cover-pill">Segundo Avance de Proyecto · Ingeniería de Software</div>
+      <h1 class="cover-title" style="color:#fff; border:none; padding:0; margin:0 0 10px 0; display:block;">RestoVoice AI + POS</h1>
+      <p class="cover-subtitle">
+        Sistema Integral de Punto de Venta (POS) en Tiempo Real con Asistente Telefónico de Inteligencia Artificial para la Gestión Automatizada de Pedidos y Reservaciones en Restaurantes
+      </p>
+    </div>
+
+    <div class="cover-body">
+      <div>
+        <div class="cover-stage-box">
+          <div class="label">Etapa del Documento</div>
+          <div class="value">Desarrollo, implementación y pruebas iniciales</div>
+        </div>
+
+        <table class="cover-meta">
+          <tr>
+            <td class="k">Nombre del Proyecto</td>
+            <td class="v">RestoVoice AI + POS (MVP Funcional v1.1)</td>
+          </tr>
+          <tr>
+            <td class="k">Integrante(s)</td>
+            <td class="v">
+              José Carlos Núñez Acosta<br/>
+              <span class="placeholder-hint">[Agregar otros integrantes del equipo si aplica]</span>
+            </td>
+          </tr>
+          <tr>
+            <td class="k">Materia</td>
+            <td class="v"><span class="placeholder-hint">[Nombre de la materia / asignatura]</span></td>
+          </tr>
+          <tr>
+            <td class="k">Docente</td>
+            <td class="v"><span class="placeholder-hint">[Nombre completo del docente]</span></td>
+          </tr>
+          <tr>
+            <td class="k">Institución / Carrera</td>
+            <td class="v"><span class="placeholder-hint">[Institución educativa · Carrera / Grupo]</span></td>
+          </tr>
+          <tr>
+            <td class="k">Fecha de Entrega</td>
+            <td class="v">26 de noviembre de 2026</td>
+          </tr>
+        </table>
+      </div>
+
+      <div class="cover-footer">
+        <div>Repositorio local: <code>RestoVoice/</code> (Backend FastAPI + Frontend Angular 19)</div>
+        <div class="cover-badges">
+          <span class="cover-badge">FastAPI · Python 3.12</span>
+          <span class="cover-badge">Angular 19 · Signals</span>
+          <span class="cover-badge">Vapi.ai · Twilio</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== 2. CORRECCIONES DEL PRIMER AVANCE ===================== -->
+  <h1><span class="sec-num">2.</span> Correcciones y ajustes respecto al primer avance</h1>
+  <p>
+    Al pasar de la fase de planeación y propuesta del primer avance a la construcción práctica del prototipo funcional, se revisaron las observaciones iniciales sobre viabilidad técnica, facilidad de demostración sin dependencias rígidas de infraestructura y robustez en telefonía real. Con base en ello, se incorporaron las siguientes mejoras manteniendo íntegra la coherencia con el problema, alcance e hipótesis originales:
+  </p>
+
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th style="width:24%;">Aspecto ajustado</th>
+        <th style="width:36%;">Qué se modificó</th>
+        <th style="width:40%;">Justificación técnica</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Motor de base de datos configurable</strong></td>
+        <td>Se implementó soporte nativo para PostgreSQL mediante la variable <code>DATABASE_URL</code> con respaldo automático en SQLite (<code>restovoice.db</code>).</td>
+        <td>Permite ejecutar pruebas inmediatas en cualquier equipo sin depender de levantar un servicio de PostgreSQL local, manteniendo compatibilidad directa con producción.</td>
+      </tr>
+      <tr>
+        <td><strong>Simulador de Llamada IA integrado en la UI</strong></td>
+        <td>Se añadió un drawer lateral interactivo dentro del propio POS que invoca los mismos endpoints de <em>Function Calling</em> que utiliza la telefonía real.</td>
+        <td>Facilita pruebas reproducibles y demostraciones académicas en vivo incluso sin cobertura telefónica o créditos externos activos.</td>
+      </tr>
+      <tr>
+        <td><strong>Transcriptor STT para telefonía en español</strong></td>
+        <td>Se sustituyó el transcriptor inicial (<code>gpt-4o-mini-transcribe</code>) por <strong>Deepgram Nova-2 (<code>es-419</code>)</strong> en Vapi.ai.</td>
+        <td>Durante las primeras llamadas telefónicas reales a 8 kHz, el modelo inicial producía alucinaciones en otros idiomas sobre el ruido de línea; Deepgram mejoró drásticamente el reconocimiento de platillos en español de México.</td>
+      </tr>
+      <tr>
+        <td><strong>Base de conocimiento FAQ y transferencia a humano</strong></td>
+        <td>Se agregó la tabla <code>configuracion_restaurante</code> editable desde el panel web y el endpoint <code>POST /api/ai/transferir-humano</code> con alerta WebSocket urgente.</td>
+        <td>Evita respuestas estáticas en el prompt y resuelve escenarios reales donde el cliente pide hablar con recepción o consulta horarios/servicios actualizados.</td>
+      </tr>
+      <tr>
+        <td><strong>Notificaciones SMS/WhatsApp con modo simulación</strong></td>
+        <td>Se encapsuló Twilio en <code>notifications.py</code> con detección de modo <em>live</em> y fallback automático a simulación persistida en base de datos.</td>
+        <td>Garantiza evidencia verificable en el panel web y evita bloqueos del flujo principal ante restricciones de cuentas Twilio Trial.</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <!-- ===================== 3. DISEÑO Y ESTRUCTURA DEL SISTEMA ===================== -->
+  <h1 class="page-break"><span class="sec-num">3.</span> Diseño y estructura del sistema</h1>
+
+  <h2>3.1 Arquitectura general</h2>
+  <p>
+    <strong>RestoVoice AI + POS</strong> sigue una arquitectura desacoplada cliente-servidor orientada a eventos en tiempo real. El backend en <strong>FastAPI</strong> centraliza las reglas de negocio (cálculo de impuestos, validación de stock, asignación óptima de mesas y auditoría de llamadas), expone una API REST unificada para el Punto de Venta y el Agente de Voz, y difunde cambios instantáneos hacia todas las pantallas abiertas mediante <strong>WebSockets (<code>/ws/pos</code>)</strong>.
+  </p>
+
+  <!-- DIAGRAMA 1: ARQUITECTURA GENERAL (SVG ORIGINAL) -->
+  <div class="svg-box">
+    <svg viewBox="0 0 760 275" width="100%" xmlns="http://www.w3.org/2000/svg" style="font-family:'Segoe UI',Arial,sans-serif;">
+      <defs>
+        <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+        </marker>
+        <marker id="arrIndigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#4f46e5"/>
+        </marker>
+        <marker id="arrGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+        </marker>
+      </defs>
+
+      <!-- Capa 1: Cliente Telefonico + Vapi -->
+      <rect x="10" y="18" width="165" height="238" rx="10" fill="#eef2ff" stroke="#818cf8" stroke-width="1.5"/>
+      <text x="92" y="38" text-anchor="middle" font-size="10.5" font-weight="700" fill="#312e81">1. CAPA DE VOZ IA</text>
+      <rect x="22" y="50" width="141" height="44" rx="7" fill="#ffffff" stroke="#a5b4fc"/>
+      <text x="92" y="68" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1e293b">Llamada Telefónica</text>
+      <text x="92" y="83" text-anchor="middle" font-size="8.2" fill="#475569">Cliente / Celular PSTN</text>
+
+      <rect x="22" y="106" width="141" height="82" rx="7" fill="#4f46e5"/>
+      <text x="92" y="124" text-anchor="middle" font-size="9.5" font-weight="700" fill="#ffffff">Orquestador Vapi.ai</text>
+      <text x="92" y="140" text-anchor="middle" font-size="8" fill="#e0e7ff">STT: Deepgram Nova-2 (es)</text>
+      <text x="92" y="154" text-anchor="middle" font-size="8" fill="#e0e7ff">LLM: OpenAI GPT-4.1</text>
+      <text x="92" y="168" text-anchor="middle" font-size="8" fill="#e0e7ff">TTS: Cartesia Sonic 3.6</text>
+      <text x="92" y="181" text-anchor="middle" font-size="7.8" fill="#c7d2fe">9 Tools + endCall</text>
+
+      <rect x="22" y="200" width="141" height="44" rx="7" fill="#ffffff" stroke="#a5b4fc"/>
+      <text x="92" y="218" text-anchor="middle" font-size="9" font-weight="700" fill="#1e293b">Túnel HTTPS (ngrok)</text>
+      <text x="92" y="232" text-anchor="middle" font-size="7.8" fill="#475569">/api/ai/vapi-webhook</text>
+
+      <line x1="92" y1="94" x2="92" y2="105" stroke="#4f46e5" stroke-width="1.5" marker-end="url(#arrIndigo)"/>
+      <line x1="92" y1="188" x2="92" y2="199" stroke="#4f46e5" stroke-width="1.5" marker-end="url(#arrIndigo)"/>
+
+      <!-- Capa 2: Backend FastAPI -->
+      <rect x="210" y="18" width="235" height="238" rx="10" fill="#f8fafc" stroke="#334155" stroke-width="1.5"/>
+      <text x="327" y="38" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f172a">2. BACKEND FASTAPI (PYTHON 3.12)</text>
+
+      <rect x="224" y="50" width="207" height="48" rx="7" fill="#0f172a"/>
+      <text x="327" y="68" text-anchor="middle" font-size="9.3" font-weight="700" fill="#ffffff">API REST POS + 9 Tools Voz IA</text>
+      <text x="327" y="84" text-anchor="middle" font-size="7.8" fill="#cbd5e1">/api/ordenes · /api/mesas · /api/ai/*</text>
+
+      <rect x="224" y="108" width="100" height="58" rx="7" fill="#ffffff" stroke="#94a3b8"/>
+      <text x="274" y="126" text-anchor="middle" font-size="8.8" font-weight="700" fill="#0f172a">WebSockets</text>
+      <text x="274" y="140" text-anchor="middle" font-size="7.8" fill="#475569">WS /ws/pos</text>
+      <text x="274" y="153" text-anchor="middle" font-size="7.5" fill="#4f46e5">Broadcast en vivo</text>
+
+      <rect x="331" y="108" width="100" height="58" rx="7" fill="#ecfdf5" stroke="#34d399"/>
+      <text x="381" y="126" text-anchor="middle" font-size="8.8" font-weight="700" fill="#065f46">BackgroundTasks</text>
+      <text x="381" y="140" text-anchor="middle" font-size="7.8" fill="#047857">notifications.py</text>
+      <text x="381" y="153" text-anchor="middle" font-size="7.5" fill="#047857">Twilio SMS / WA</text>
+
+      <rect x="224" y="178" width="207" height="66" rx="7" fill="#fffbeb" stroke="#fbbf24"/>
+      <text x="327" y="196" text-anchor="middle" font-size="9.2" font-weight="700" fill="#78350f">SQLAlchemy 2.0 · Persistencia (8 tablas)</text>
+      <text x="327" y="211" text-anchor="middle" font-size="7.6" fill="#92400e">mesas · productos · ordenes · detalles_orden</text>
+      <text x="327" y="224" text-anchor="middle" font-size="7.6" fill="#92400e">reservaciones · llamadas · config_faq · notifs</text>
+      <text x="327" y="237" text-anchor="middle" font-size="7.5" font-weight="600" fill="#b45309">SQLite (local) / PostgreSQL (DATABASE_URL)</text>
+
+      <line x1="327" y1="166" x2="327" y2="177" stroke="#475569" stroke-width="1.4" marker-end="url(#arr)"/>
+      <line x1="274" y1="98" x2="274" y2="107" stroke="#475569" stroke-width="1.4" marker-end="url(#arr)"/>
+      <line x1="381" y1="98" x2="381" y2="107" stroke="#059669" stroke-width="1.4" marker-end="url(#arrGreen)"/>
+
+      <!-- Capa 3: Frontend Angular 19 -->
+      <rect x="480" y="18" width="270" height="238" rx="10" fill="#f0fdf4" stroke="#34d399" stroke-width="1.5"/>
+      <text x="615" y="38" text-anchor="middle" font-size="10.5" font-weight="700" fill="#065f46">3. FRONTEND ANGULAR 19 + SIGNALS</text>
+
+      <rect x="494" y="50" width="242" height="36" rx="7" fill="#0f172a"/>
+      <text x="615" y="66" text-anchor="middle" font-size="9" font-weight="700" fill="#ffffff">PosStoreService (Estado Reactivo)</text>
+      <text x="615" y="79" text-anchor="middle" font-size="7.6" fill="#94a3b8">HTTP Client + Reconexión WS + Campana Audio</text>
+
+      <rect x="494" y="96" width="116" height="44" rx="6" fill="#ffffff" stroke="#86efac"/>
+      <text x="552" y="114" text-anchor="middle" font-size="8.6" font-weight="700" fill="#0f172a">Terminal POS</text>
+      <text x="552" y="128" text-anchor="middle" font-size="7.5" fill="#475569">Catálogo, IVA y Cobro</text>
+
+      <rect x="620" y="96" width="116" height="44" rx="6" fill="#ffffff" stroke="#86efac"/>
+      <text x="678" y="114" text-anchor="middle" font-size="8.6" font-weight="700" fill="#0f172a">Monitor KDS</text>
+      <text x="678" y="128" text-anchor="middle" font-size="7.5" fill="#475569">Comandas + Cronómetro</text>
+
+      <rect x="494" y="148" width="116" height="44" rx="6" fill="#ffffff" stroke="#86efac"/>
+      <text x="552" y="166" text-anchor="middle" font-size="8.6" font-weight="700" fill="#0f172a">Mesas y Reservas</text>
+      <text x="552" y="180" text-anchor="middle" font-size="7.5" fill="#475569">12 Mesas + Agenda Hoy</text>
+
+      <rect x="620" y="148" width="116" height="44" rx="6" fill="#ffffff" stroke="#86efac"/>
+      <text x="678" y="166" text-anchor="middle" font-size="8.6" font-weight="700" fill="#0f172a">Llamadas IA</text>
+      <text x="678" y="180" text-anchor="middle" font-size="7.5" fill="#475569">Chat + Auditoría Tools</text>
+
+      <rect x="494" y="200" width="242" height="44" rx="6" fill="#eef2ff" stroke="#818cf8"/>
+      <text x="615" y="218" text-anchor="middle" font-size="8.6" font-weight="700" fill="#312e81">Configuración FAQ + Simulador Llamada IA</text>
+      <text x="615" y="232" text-anchor="middle" font-size="7.5" fill="#4338ca">Edición en vivo + Pruebas locales sin telefonía</text>
+
+      <!-- Flechas entre capas -->
+      <line x1="175" y1="220" x2="208" y2="76" stroke="#4f46e5" stroke-width="1.8" marker-end="url(#arrIndigo)"/>
+      <text x="192" y="138" text-anchor="middle" font-size="7.5" font-weight="700" fill="#4f46e5" transform="rotate(-76 192 138)">HTTPS JSON</text>
+
+      <line x1="445" y1="74" x2="492" y2="68" stroke="#059669" stroke-width="1.8" marker-end="url(#arrGreen)" marker-start="url(#arrGreen)"/>
+      <text x="468" y="58" text-anchor="middle" font-size="7.4" font-weight="700" fill="#059669">REST + WS</text>
+    </svg>
+    <div style="font-size:8.5pt; color:#475569; font-style:italic; margin-top:4px;">
+      <strong>Figura 1.</strong> Arquitectura general de tres capas de RestoVoice AI + POS y sincronización en tiempo real.
+    </div>
+  </div>
+
+  <h2>3.2 Diagrama de flujo del funcionamiento operativo</h2>
+  <p>
+    El flujo principal ilustra cómo una llamada entrante es procesada por el agente telefónico, validada en el servidor contra las reglas de negocio (disponibilidad de menú o capacidad de mesas), persistida en base de datos y reflejada de manera inmediata en las pantallas operativas del restaurante junto con la notificación externa al cliente.
+  </p>
+
+  <!-- DIAGRAMA 2: FLUJO OPERATIVO (SVG ORIGINAL) -->
+  <div class="svg-box">
+    <svg viewBox="0 0 760 245" width="100%" xmlns="http://www.w3.org/2000/svg" style="font-family:'Segoe UI',Arial,sans-serif;">
+      <defs>
+        <marker id="fArr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+        </marker>
+      </defs>
+
+      <!-- Inicio -->
+      <rect x="12" y="92" width="96" height="46" rx="23" fill="#0f172a"/>
+      <text x="60" y="112" text-anchor="middle" font-size="8.6" font-weight="700" fill="#ffffff">Llamada</text>
+      <text x="60" y="125" text-anchor="middle" font-size="7.8" fill="#cbd5e1">Cliente marca</text>
+
+      <!-- Paso 2: Transcripcion -->
+      <rect x="132" y="88" width="118" height="54" rx="8" fill="#eef2ff" stroke="#6366f1" stroke-width="1.5"/>
+      <text x="191" y="108" text-anchor="middle" font-size="8.6" font-weight="700" fill="#312e81">Vapi.ai + Deepgram</text>
+      <text x="191" y="121" text-anchor="middle" font-size="7.6" fill="#4338ca">Transcribe español y</text>
+      <text x="191" y="133" text-anchor="middle" font-size="7.6" fill="#4338ca">detecta intención</text>
+
+      <!-- Decision (Rombo) -->
+      <polygon points="325,72 385,115 325,158 265,115" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.6"/>
+      <text x="325" y="112" text-anchor="middle" font-size="8.4" font-weight="700" fill="#78350f">¿Qué acción</text>
+      <text x="325" y="124" text-anchor="middle" font-size="8.4" font-weight="700" fill="#78350f">solicita?</text>
+
+      <!-- Rama Superior: Pedido -->
+      <rect x="420" y="14" width="150" height="46" rx="7" fill="#ffffff" stroke="#6366f1" stroke-width="1.3"/>
+      <text x="495" y="32" text-anchor="middle" font-size="8.4" font-weight="700" fill="#312e81">Pedido (Pickup/Domicilio)</text>
+      <text x="495" y="45" text-anchor="middle" font-size="7.4" fill="#475569">Valida stock · Calcula IVA 16%</text>
+      <text x="495" y="55" text-anchor="middle" font-size="7.2" fill="#4f46e5">POST /api/ai/ordenes</text>
+
+      <!-- Rama Media-Alta: Reservacion -->
+      <rect x="420" y="72" width="150" height="46" rx="7" fill="#ffffff" stroke="#10b981" stroke-width="1.3"/>
+      <text x="495" y="90" text-anchor="middle" font-size="8.4" font-weight="700" fill="#065f46">Reservación / Cancelación</text>
+      <text x="495" y="103" text-anchor="middle" font-size="7.4" fill="#475569">Asigna o libera mesa óptima</text>
+      <text x="495" y="113" text-anchor="middle" font-size="7.2" fill="#059669">/api/ai/reservaciones</text>
+
+      <!-- Rama Media-Baja: FAQ -->
+      <rect x="420" y="130" width="150" height="42" rx="7" fill="#ffffff" stroke="#64748b" stroke-width="1.3"/>
+      <text x="495" y="148" text-anchor="middle" font-size="8.4" font-weight="700" fill="#1e293b">Consulta FAQ / Estatus</text>
+      <text x="495" y="161" text-anchor="middle" font-size="7.4" fill="#475569">Lee horarios, menú u orden KDS</text>
+
+      <!-- Rama Inferior: Transferencia Humano -->
+      <rect x="420" y="184" width="150" height="46" rx="7" fill="#fef2f2" stroke="#ef4444" stroke-width="1.4"/>
+      <text x="495" y="202" text-anchor="middle" font-size="8.4" font-weight="700" fill="#991b1b">Transferencia a Humano</text>
+      <text x="495" y="215" text-anchor="middle" font-size="7.4" fill="#b91c1c">Alerta roja en POS + Tel. recepción</text>
+      <text x="495" y="225" text-anchor="middle" font-size="7.2" fill="#991b1b">POST /api/ai/transferir-humano</text>
+
+      <!-- Salida final: Sync POS + Twilio + Fin -->
+      <rect x="604" y="42" width="144" height="72" rx="8" fill="#065f46"/>
+      <text x="676" y="61" text-anchor="middle" font-size="8.5" font-weight="700" fill="#ffffff">Sync Tiempo Real</text>
+      <text x="676" y="75" text-anchor="middle" font-size="7.5" fill="#d1fae5">• WS /ws/pos → KDS / Mesas</text>
+      <text x="676" y="88" text-anchor="middle" font-size="7.5" fill="#d1fae5">• Campana + Toast en POS</text>
+      <text x="676" y="101" text-anchor="middle" font-size="7.5" fill="#d1fae5">• Twilio SMS (Background)</text>
+
+      <rect x="604" y="138" width="144" height="68" rx="8" fill="#1e293b"/>
+      <text x="676" y="157" text-anchor="middle" font-size="8.5" font-weight="700" fill="#ffffff">Cierre y Auditoría</text>
+      <text x="676" y="171" text-anchor="middle" font-size="7.5" fill="#cbd5e1">• Respuesta voz en español</text>
+      <text x="676" y="184" text-anchor="middle" font-size="7.5" fill="#cbd5e1">• Colgado auto (endCall)</text>
+      <text x="676" y="197" text-anchor="middle" font-size="7.5" fill="#a5b4fc">• Guarda transcripción chat</text>
+
+      <!-- Conectores -->
+      <line x1="108" y1="115" x2="130" y2="115" stroke="#334155" stroke-width="1.5" marker-end="url(#fArr)"/>
+      <line x1="250" y1="115" x2="263" y2="115" stroke="#334155" stroke-width="1.5" marker-end="url(#fArr)"/>
+
+      <path d="M 355 94 L 395 37 L 418 37" fill="none" stroke="#334155" stroke-width="1.3" marker-end="url(#fArr)"/>
+      <path d="M 385 115 L 402 95 L 418 95" fill="none" stroke="#334155" stroke-width="1.3" marker-end="url(#fArr)"/>
+      <path d="M 385 115 L 402 151 L 418 151" fill="none" stroke="#334155" stroke-width="1.3" marker-end="url(#fArr)"/>
+      <path d="M 355 136 L 395 207 L 418 207" fill="none" stroke="#ef4444" stroke-width="1.3" marker-end="url(#fArr)"/>
+
+      <path d="M 570 37 L 588 70 L 602 70" fill="none" stroke="#334155" stroke-width="1.3" marker-end="url(#fArr)"/>
+      <path d="M 570 95 L 602 84" fill="none" stroke="#334155" stroke-width="1.3" marker-end="url(#fArr)"/>
+      <path d="M 570 151 L 602 162" fill="none" stroke="#334155" stroke-width="1.3" marker-end="url(#fArr)"/>
+      <path d="M 570 207 L 588 184 L 602 184" fill="none" stroke="#ef4444" stroke-width="1.3" marker-end="url(#fArr)"/>
+      <line x1="676" y1="114" x2="676" y2="136" stroke="#334155" stroke-width="1.4" marker-end="url(#fArr)"/>
+    </svg>
+    <div style="font-size:8.5pt; color:#475569; font-style:italic; margin-top:4px;">
+      <strong>Figura 2.</strong> Diagrama de flujo end-to-end desde la recepción telefónica hasta la actualización del POS y auditoría de llamada.
+    </div>
+  </div>
+
+  <h2>3.3 Descripción de módulos e interacción</h2>
+  <ul>
+    <li><strong>Capa de datos y modelos (<code>backend/database.py</code>, <code>backend/models.py</code>, <code>backend/seed.py</code>):</strong> Define ocho entidades relacionales en SQLAlchemy 2.0 (<code>mesas</code>, <code>productos</code>, <code>reservaciones</code>, <code>ordenes</code>, <code>detalles_orden</code>, <code>registros_llamada</code>, <code>configuracion_restaurante</code> y <code>notificaciones_enviadas</code>) y precarga un escenario realista con 12 mesas (Salón y Terraza), 18 platillos en MXN, 4 reservaciones y 3 órdenes activas.</li>
+    <li><strong>Controlador REST, WebSockets y Webhook de Voz (<code>backend/main.py</code>):</strong> Expone CRUD completo para caja, cocina y mesas, el canal <code>WS /ws/pos</code> para notificaciones en vivo, los 9 endpoints de <em>Function Calling</em> (<code>/api/ai/*</code>) y el adaptador <code>POST /api/ai/vapi-webhook</code> que atiende tanto <code>tool-calls</code> como reportes finales <code>end-of-call-report</code>.</li>
+    <li><strong>Servicio de notificaciones (<code>backend/notifications.py</code>):</strong> Ejecutado en segundo plano mediante <code>BackgroundTasks</code> de FastAPI para no bloquear la respuesta de voz; integra Twilio SDK (SMS/WhatsApp) y fallback automático a simulación.</li>
+    <li><strong>Aplicación POS reactiva (<code>frontend/src/app/</code>):</strong> Estructurada con Angular 19 Standalone Components y un almacén central basado en <em>Signals</em> (<code>PosStoreService</code>) que mantiene sincronizadas las cinco vistas (Terminal POS, Monitor KDS, Mesas y Reservas, Llamadas IA y Configuración FAQ) y el drawer simulador sin recargas de página.</li>
+  </ul>
+
+  <!-- ===================== 4. DESARROLLO E IMPLEMENTACIÓN INICIAL ===================== -->
+  <h1 class="page-break"><span class="sec-num">4.</span> Desarrollo e implementación inicial</h1>
+
+  <h2>4.1 Herramientas, tecnologías y lenguajes utilizados</h2>
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th style="width:22%;">Capa</th>
+        <th style="width:33%;">Tecnologías / Librerías</th>
+        <th style="width:45%;">Función en el proyecto</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Backend</strong></td>
+        <td>Python 3.12, FastAPI, Uvicorn, Pydantic v2, SQLAlchemy 2.0, WebSockets</td>
+        <td>Lógica de negocio, validación tipada, API REST OpenAPI 3.1, cálculo de IVA y difusión en tiempo real.</td>
+      </tr>
+      <tr>
+        <td><strong>Base de Datos</strong></td>
+        <td>SQLite (local por defecto) / PostgreSQL (<code>psycopg2-binary</code>)</td>
+        <td>Persistencia relacional con cambio por variable <code>DATABASE_URL</code> y script <code>init_postgres.sql</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>Frontend POS</strong></td>
+        <td>Angular 19 (Standalone + Signals), TypeScript 5.7, Tailwind CSS 3.4, Lucide Icons</td>
+        <td>Interfaz táctil de alta velocidad con números tabulares (<code>tabular-nums</code>), alertas sonoras Web Audio y proxy local.</td>
+      </tr>
+      <tr>
+        <td><strong>Voz IA y Telefonía</strong></td>
+        <td>Vapi.ai, Deepgram Nova-2 (<code>es-419</code>), GPT-4.1, Cartesia Sonic 3.6, ngrok</td>
+        <td>Recepción de llamadas telefónicas reales, reconocimiento de voz en español latino y ejecución de 9 herramientas contra FastAPI.</td>
+      </tr>
+      <tr>
+        <td><strong>Mensajería</strong></td>
+        <td>Twilio Python SDK (<code>twilio</code>), <code>python-dotenv</code>, <code>httpx</code></td>
+        <td>Envío asíncrono de confirmaciones SMS/WhatsApp y registro auditable en base de datos.</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2>4.2 Fragmentos relevantes de código implementado</h2>
+  <p>
+    A continuación se muestran dos fragmentos reales del núcleo del sistema: (1) la validación de disponibilidad, cálculo exacto de IVA en servidor y persistencia atómica de órdenes telefónicas o de caja en <code>backend/main.py</code>, y (2) el manejo reactivo de eventos WebSocket con Angular Signals en <code>pos-store.service.ts</code>.
+  </p>
+
+  <div class="avoid-break">
+    <h3>Fragmento 1 — Creación de orden, validación de inventario y cálculo de IVA (<code>backend/main.py</code>)</h3>
+    <pre><code>for raw_item in items:
+    prod = _resolve_producto(db, raw_item.get("producto_id"), raw_item.get("nombre_producto"))
+    if not prod.disponible:
+        raise HTTPException(
+            status_code=400,
+            detail=f"El producto '{prod.nombre}' se encuentra agotado actualmente.",
+        )
+    qty = int(raw_item.get("cantidad", 1))
+    line_sub = _q2(Decimal(prod.precio) * qty)
+    raw_sum += line_sub
+    detalles.append(DetalleOrden(
+        producto_id=prod.id, cantidad=qty, precio_unitario=prod.precio,
+        notas=raw_item.get("notas"), subtotal=line_sub,
+    ))
+
+subtotal = _q2(raw_sum) if not iva_incluido else _q2(raw_sum / (Decimal("1.00") + IVA_RATE))
+impuestos = _q2(subtotal * IVA_RATE) if not iva_incluido else _q2(raw_sum - subtotal)
+total = _q2(subtotal + impuestos) if not iva_incluido else _q2(raw_sum)</code></pre>
+  </div>
+
+  <div class="avoid-break">
+    <h3>Fragmento 2 — Recepción de eventos en tiempo real por WebSocket (<code>frontend/src/app/services/pos-store.service.ts</code>)</h3>
+    <pre><code>case 'nueva_orden': {
+  const orden = data as Orden;
+  this.upsertOrden(orden);
+  if (orden.origen === 'voz_ia') {
+    this.playChime();
+    this.pushToast(
+      `Nueva orden telefónica IA · ${orden.folio}`,
+      `${orden.cliente_nombre} · ${this.formatTipo(orden.tipo)} · $${orden.total.toFixed(2)} MXN`,
+      'ai', orden.folio
+    );
+  }
+  break;
+}
+case 'alerta_transferencia_humano': {
+  this.alertaTransferenciaActiva.set(data as AlertaTransferencia);
+  this.playChime(true);
+  break;
+}</code></pre>
+  </div>
+
+  <h2 class="page-break">4.3 Evidencias visuales de los módulos desarrollados</h2>
+  <p>
+    Todas las capturas siguientes fueron tomadas directamente del sistema real en ejecución (<code>http://localhost:4200</code> conectado al servidor FastAPI en <code>http://127.0.0.1:8000</code>).
+  </p>
+
+  <figure>
+    <img src="evidencias/01_pos_terminal.png" alt="Terminal Punto de Venta RestoVoice" />
+    <figcaption><strong>Figura 3.</strong> Vista 1 — Terminal Punto de Venta (división 65% catálogo / 35% ticket activo) con barra superior en vivo, categorías, precios en formato tabular MXN, desglose de IVA 16% y calculadora de cambio en efectivo.</figcaption>
+  </figure>
+
+  <figure>
+    <img src="evidencias/03_mesas_reservas.png" alt="Mapa de 12 Mesas y Agenda de Reservaciones" />
+    <figcaption><strong>Figura 4.</strong> Vista 3 — Plano visual de 12 mesas (Salón y Terraza) con código de color semántico y agenda diaria de reservaciones. Se aprecia una reservación real registrada por llamada telefónica (<em>Mesa 1 · Voz IA · WhatsApp Enviado</em>).</figcaption>
+  </figure>
+
+  <figure>
+    <img src="evidencias/04_config_faq.png" alt="Configuración del Restaurante FAQ y Auditoría Twilio" />
+    <figcaption><strong>Figura 5.</strong> Vista 5 — Panel de Configuración del Restaurante (Base de Conocimiento FAQ editable en vivo) y registro auditable de notificaciones enviadas en modo <em>Twilio Live</em> (<code>ORD-106</code> y <code>RES-5</code>).</figcaption>
+  </figure>
+
+  <figure>
+    <img src="evidencias/09_swagger_docs.png" alt="Documentación OpenAPI Swagger FastAPI" />
+    <figcaption><strong>Figura 6.</strong> Documentación interactiva OpenAPI 3.1 (<code>/docs</code>) generada por FastAPI exponiendo los endpoints del POS, configuración FAQ, notificaciones y herramientas de Voz IA.</figcaption>
+  </figure>
+
+  <!-- ===================== 5. PRUEBAS INICIALES DEL PROYECTO ===================== -->
+  <h1 class="page-break"><span class="sec-num">5.</span> Pruebas iniciales del proyecto</h1>
+  <p>
+    Para validar la correcta integración entre el motor de voz/herramientas, la lógica de negocio en FastAPI, la persistencia en base de datos y la actualización en tiempo real del panel Angular vía WebSocket, se ejecutaron y documentaron <strong>tres pruebas funcionales reales</strong> (superando el mínimo requerido de dos pruebas).
+  </p>
+
+  <!-- PRUEBA 1 -->
+  <div class="test-header">
+    <span>Prueba 1: Generación de Pedido Telefónico por IA y Sincronización WebSocket en KDS</span>
+    <span class="badge-pass">Satisfactoria</span>
+  </div>
+  <div class="test-box">
+    <p><strong>Objetivo:</strong> Verificar que una solicitud telefónica en lenguaje natural resuelva correctamente los platillos del menú, calcule subtotal, IVA (16%) y total en el servidor, persista la orden con origen <code>voz_ia</code>, dispare la notificación en segundo plano y actualice el Monitor de Cocina (KDS) sin recargar la página.</p>
+    <p><strong>Datos de entrada:</strong> Teléfono <code>+52 55 4821 9034</code> · Instrucción: <em>"Pedir 2 hamburguesas término medio sin cebolla y unas papas trufadas para recoger a nombre de Carlos"</em>.</p>
+    <p><strong>Procedimiento realizado:</strong> (1) Se abrió la vista <em>Monitor Cocina (KDS)</em> con conexión WebSocket activa. (2) Se abrió el drawer <em>Simular Llamada IA</em> y se ejecutó el escenario de pedido para recoger invocando <code>POST /api/ai/simular-llamada</code> → <code>GET /api/ai/menu</code> → <code>POST /api/ai/ordenes</code>. (3) Se verificó la respuesta JSON, la notificación toast y la aparición inmediata de la comanda en el tablero KDS.</p>
+    <p><strong>Resultado esperado vs. obtenido:</strong> Se esperaba la creación de una orden válida con cálculo exacto de IVA y difusión inmediata. El servidor generó el folio <strong><code>ORD-107</code></strong> con <code>2x Hamburguesa Brasa Clásica ($390.00)</code> con nota <code>"sin cebolla, término medio"</code> y <code>1x Papas Gajo Trufadas ($115.00)</code>: Subtotal <code>$505.00</code>, IVA <code>$80.80</code>, Total <strong><code>$585.80 MXN</code></strong>, <code>whatsapp_enviado=true</code>. La comanda apareció instantáneamente en el KDS resaltada con badge <code>Llamada IA</code> y alerta amarilla de cocina.</p>
+    <p><strong>Conclusión:</strong> <strong>Satisfactoria.</strong> El flujo completo de toma de pedido por voz, cálculo financiero exacto en servidor y sincronización en vivo con cocina funcionó sin errores ni latencia perceptible.</p>
+  </div>
+
+  <figure>
+    <img src="evidencias/05_prueba1_drawer_pedido_ia.png" alt="Evidencia Prueba 1 Drawer Simulador IA" />
+    <figcaption><strong>Figura 7 (Evidencia Prueba 1a).</strong> Ejecución de <code>consultar_menu</code> y <code>crear_orden</code> generando <code>ORD-107</code>, con transcripción tipo chat, toast de confirmación y KDS actualizándose al fondo.</figcaption>
+  </figure>
+
+  <figure>
+    <img src="evidencias/06_prueba1_kds_nueva_orden.png" alt="Evidencia Prueba 1 Comanda en KDS" />
+    <figcaption><strong>Figura 8 (Evidencia Prueba 1b).</strong> Comanda <code>#107 (ORD-107)</code> recibida en tiempo real en el Monitor de Cocina con cronómetro tabular, etiqueta <code>Llamada IA</code>, notas de cocina resaltadas y botón táctil <em>Iniciar Preparación</em>.</figcaption>
+  </figure>
+
+  <!-- PRUEBA 2 -->
+  <div class="test-header page-break">
+    <span>Prueba 2: Validación de Inventario y Bloqueo de Platillo Agotado en API y Voz IA</span>
+    <span class="badge-pass">Satisfactoria</span>
+  </div>
+  <div class="test-box">
+    <p><strong>Objetivo:</strong> Comprobar que el sistema impide registrar pedidos que contengan platillos marcados como agotados (<code>disponible=False</code>), tanto en el endpoint directo <code>POST /api/ai/ordenes</code> como a través del asistente telefónico, evitando comandas inválidas en cocina.</p>
+    <p><strong>Datos de entrada:</strong> Teléfono <code>+52 55 6120 7788</code> · Cliente <code>Héctor</code> · Producto solicitado: <code>Rib-Eye a la Parrilla 400g</code> (estado en BD: <code>disponible=False</code>).</p>
+    <p><strong>Procedimiento realizado:</strong> (1) Se envió una petición <code>POST /api/ai/ordenes</code> solicitando 1 unidad de <code>Rib-Eye a la Parrilla 400g</code>. (2) Se ejecutó además el escenario de validación de producto agotado en el Simulador de Llamada IA. (3) Se verificó el código de respuesta HTTP y que no se creara ninguna orden nueva en el KDS.</p>
+    <p><strong>Resultado esperado vs. obtenido:</strong> Se esperaba el rechazo controlado con código HTTP 400 y una respuesta cortés sugiriendo alternativas. El backend respondió exactamente <code>HTTP 400 Bad Request</code> con cuerpo <code>{"detail": "El producto 'Rib-Eye a la Parrilla 400g' se encuentra agotado actualmente."}</code>; el KDS permaneció intacto con únicamente la orden <code>#107</code> y la IA ofreció sustitutos disponibles.</p>
+    <p><strong>Conclusión:</strong> <strong>Satisfactoria.</strong> La validación de inventario en el servidor garantiza integridad operativa y protege a cocina contra pedidos de insumos sin existencia.</p>
+  </div>
+
+  <figure>
+    <img src="evidencias/07_prueba2_platillo_agotado.png" alt="Evidencia Prueba 2 Bloqueo de platillo agotado" />
+    <figcaption><strong>Figura 9 (Evidencia Prueba 2).</strong> Rechazo automático de <code>Rib-Eye a la Parrilla 400g</code> por encontrarse agotado, conservando intacto el tablero KDS al fondo.</figcaption>
+  </figure>
+
+  <!-- PRUEBA 3 -->
+  <div class="test-header page-break">
+    <span>Prueba 3: Transferencia de Llamada a Humano con Alerta Urgente WebSocket y Registro Histórico</span>
+    <span class="badge-pass">Satisfactoria</span>
+  </div>
+  <div class="test-box">
+    <p><strong>Objetivo:</strong> Validar que cuando un cliente solicita atención humana o un evento especial, el endpoint <code>POST /api/ai/transferir-humano</code> registra la llamada con bandera <code>escalada_humano=True</code>, devuelve el número de recepción configurado en <code>configuracion_restaurante</code> y emite una alerta visual urgente en el panel web.</p>
+    <p><strong>Datos de entrada:</strong> Teléfono <code>+52 55 7711 2233</code> · Motivo: <em>"Quiero hablar con el gerente o recepción para cotizar un evento privado de 35 personas"</em>.</p>
+    <p><strong>Procedimiento realizado:</strong> (1) Se invocó el flujo de transferencia a humano desde el Simulador IA conectado a <code>POST /api/ai/transferir-humano</code>. (2) Se observó la emisión del evento WebSocket <code>alerta_transferencia_humano</code> en el navegador. (3) Se navegó a la vista <em>Llamadas IA</em> para inspeccionar el registro persistido y la transcripción completa.</p>
+    <p><strong>Resultado esperado vs. obtenido:</strong> Se esperaba alerta visual inmediata y auditoría persistida. El backend retornó el teléfono de recepción configurado (<code>+52 55 5208 9900</code>), el panel desplegó un <strong>banner rojo urgente superior</strong> (<code>"Llamada entrante transferida a recepción"</code>) junto con una notificación flotante y el historial registró la llamada con las insignias <code>Transferencia a Humano</code> y <code>Escalada a Recepción</code>, coexistiendo con llamadas reales previas recibidas por Vapi.ai desde <code>6678211092</code>.</p>
+    <p><strong>Conclusión:</strong> <strong>Satisfactoria.</strong> El mecanismo de escalamiento humano asegura que solicitudes complejas nunca queden sin atención en piso.</p>
+  </div>
+
+  <figure>
+    <img src="evidencias/08_prueba3_transferencia_y_llamadas.png" alt="Evidencia Prueba 3 Alerta de Transferencia y Registro de Llamadas" />
+    <figcaption><strong>Figura 10 (Evidencia Prueba 3).</strong> Alerta urgente en tiempo real (banner superior y toast coral) tras ejecutar <code>transferir_humano</code>, junto con el historial auditable de llamadas IA y su transcripción tipo chat.</figcaption>
+  </figure>
+
+  <!-- ===================== 6. RESULTADOS OBTENIDOS ===================== -->
+  <h1 class="page-break"><span class="sec-num">6.</span> Resultados obtenidos</h1>
+
+  <h2>6.1 Funcionalidades que operan correctamente</h2>
+  <ul>
+    <li><strong>Operación completa de caja (Terminal POS):</strong> búsqueda instantánea, filtros por categoría, control de disponibilidad en un toque, alta de órdenes <em>En Mesa</em>, <em>Para Recoger</em> y <em>A Domicilio</em>, notas de cocina, IVA configurable y calculadora de cambio en efectivo.</li>
+    <li><strong>Monitor de Cocina (KDS) en tiempo real:</strong> actualización instantánea vía WebSocket, cronómetros en vivo con alertas visuales (10 y 15 minutos), distintivo de origen (<code>Llamada IA</code> vs <code>Caja POS</code>), insignia de método de pago y avance de estados en un toque.</li>
+    <li><strong>Mapa de Mesas y Reservaciones:</strong> 12 mesas sincronizadas por zona, cobro y liberación de mesa, creación/consulta/cancelación de reservas manuales o por voz IA con asignación automática de mesa óptima.</li>
+    <li><strong>Telefonía real con Vapi.ai y mensajería Twilio:</strong> 9 herramientas vinculadas mediante <code>setup_vapi.py</code>, respuesta de FAQ desde base de datos editable, pronunciación de cifras en español, colgado automático al despedirse (<code>endCallPhrases</code>), captura de transcripción completa vía <code>end-of-call-report</code> y envío verificado de SMS real mediante Twilio (<code>STATUS: delivered</code>).</li>
+  </ul>
+
+  <h2>6.2 Problemas encontrados, limitaciones actuales y soluciones</h2>
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th style="width:28%;">Problema o limitación</th>
+        <th style="width:32%;">Causa detectada</th>
+        <th style="width:40%;">Solución aplicada o propuesta</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Alucinaciones del transcriptor en llamadas telefónicas</strong></td>
+        <td><code>gpt-4o-mini-transcribe</code> interpretaba el ruido de línea telefónica (8 kHz) como frases en euskera o coreano.</td>
+        <td><strong>Aplicada:</strong> Se migró el transcriptor de Vapi.ai a <strong>Deepgram Nova-2 (<code>es-419</code>)</strong>, logrando reconocimiento claro en español mexicano.</td>
+      </tr>
+      <tr>
+        <td><strong>Cifras pronunciadas en inglés y llamadas sin colgarse solas</strong></td>
+        <td>El sintetizador TTS leía símbolos (<code>$203.00 MXN</code>) en inglés y el modelo no siempre invocaba <code>endCall</code>.</td>
+        <td><strong>Aplicada:</strong> Se instruyó en el System Prompt escribir cifras en palabras en español, se forzó <code>language: "es"</code> en Cartesia y se configuró <code>endCallPhrases</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>Error de compilación Angular <code>NG5002</code></strong></td>
+        <td>Bindings de clase Tailwind con barra diagonal (ej. <code>[class.bg-indigo-50/60]</code>) eran interpretados como cierre de etiqueta HTML.</td>
+        <td><strong>Aplicada:</strong> Se migraron todos los bindings compuestos a <code>[ngClass]</code>; la compilación de producción (<code>ng build</code>) finaliza con 0 errores y 0 advertencias.</td>
+      </tr>
+      <tr>
+        <td><strong>Restricciones de cuentas Twilio Trial (Limitación actual)</strong></td>
+        <td>Twilio Trial bloquea texto libre en SMS/WhatsApp y exige plantillas predefinidas (<code>sms_appointment_reminders</code>) hacia un único número verificado.</td>
+        <td><strong>Aplicada / Propuesta:</strong> Se activó envío real con plantilla Trial + registro del texto completo en español en el POS; en producción basta migrar a cuenta Twilio sin Trial y retirar <code>TWILIO_TRIAL_SMS_TEMPLATE</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>Entorno local sin despliegue permanente ni autenticación (Limitación actual)</strong></td>
+        <td>Actualmente el backend opera con túnel <code>ngrok</code> temporal y SQLite local sin pantalla de login por roles.</td>
+        <td><strong>Propuesta (siguiente etapa):</strong> Desplegar backend en servidor HTTPS fijo (Railway/Render) con PostgreSQL gestionado y añadir autenticación JWT para cajeros/gerentes.</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <!-- ===================== 7. ESTADO ACTUAL DEL PROYECTO ===================== -->
+  <h1 class="page-break"><span class="sec-num">7.</span> Estado actual del proyecto</h1>
+
+  <div class="progress-wrap avoid-break">
+    <div style="display:flex; justify-content:space-between; align-items:baseline;">
+      <strong style="font-size:11pt; color:#0f172a;">Avance general del proyecto</strong>
+      <strong style="font-size:16pt; color:#4f46e5;">85% completado</strong>
+    </div>
+    <div class="progress-track"><div class="progress-fill"></div></div>
+    <div style="font-size:8.8pt; color:#475569;">
+      Núcleo funcional completo (Backend FastAPI, 9 Tools de Voz IA, Frontend Angular 19, WebSockets en vivo, Vapi.ai en llamadas reales y Twilio SMS). Pendiente únicamente endurecimiento para producción (despliegue en nube, PostgreSQL productivo y control de acceso por roles).
+    </div>
+  </div>
+
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th style="width:34%;">Módulo / Entregable</th>
+        <th style="width:16%;">Estado</th>
+        <th style="width:12%;">Peso</th>
+        <th style="width:38%;">Justificación del avance</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Arquitectura Backend FastAPI + BD (8 tablas + Seed)</strong></td>
+        <td><span class="status-pill st-done">Terminado</span></td>
+        <td><strong>20% / 20%</strong></td>
+        <td>Modelos SQLAlchemy 2.0, esquemas Pydantic v2, seed en español y OpenAPI 3.1 probados.</td>
+      </tr>
+      <tr>
+        <td><strong>Frontend POS Angular 19 (5 vistas + Signals + WS)</strong></td>
+        <td><span class="status-pill st-done">Terminado</span></td>
+        <td><strong>25% / 25%</strong></td>
+        <td>Terminal POS, KDS, Mesas/Reservas, Llamadas IA y Configuración FAQ compilando sin errores.</td>
+      </tr>
+      <tr>
+        <td><strong>Integración Voz IA (9 Tools + Vapi.ai + Simulador)</strong></td>
+        <td><span class="status-pill st-done">Terminado</span></td>
+        <td><strong>25% / 25%</strong></td>
+        <td>Pruebas reales por llamada telefónica completadas, transcripción automática y colgado al despedirse.</td>
+      </tr>
+      <tr>
+        <td><strong>Notificaciones Twilio SMS / WhatsApp</strong></td>
+        <td><span class="status-pill st-wip">En afinación</span></td>
+        <td><strong>10% / 15%</strong></td>
+        <td>Envío real SMS verificado (<code>delivered</code>); pendiente migrar de plantilla Trial a cuenta productiva para texto libre.</td>
+      </tr>
+      <tr>
+        <td><strong>Despliegue en nube (PostgreSQL) + Login / Corte de caja</strong></td>
+        <td><span class="status-pill st-todo">Pendiente</span></td>
+        <td><strong>5% / 15%</strong></td>
+        <td>Scripts base (<code>init_postgres.sql</code>, <code>DATABASE_URL</code>) listos; falta despliegue productivo, autenticación y reporte de corte diario.</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <!-- ===================== 8. USO DE HERRAMIENTAS DE IA ===================== -->
+  <h1><span class="sec-num">8.</span> Documentación del uso de herramientas de Inteligencia Artificial</h1>
+  <p>
+    En apego a la política de transparencia académica, el diseño general, la arquitectura del sistema, las pruebas telefónicas reales, la integración con Vapi.ai/Twilio y la validación operativa fueron conducidos por los integrantes del equipo. Adicionalmente, se utilizó un asistente de Inteligencia Artificial generativa de forma acotada como apoyo técnico en <strong>tres funciones puntuales</strong> del backend, cuyos resultados fueron revisados, adaptados y verificados manualmente:
+  </p>
+
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th style="width:22%;">Función apoyada</th>
+        <th style="width:36%;">Prompt utilizado</th>
+        <th style="width:42%;">Modificaciones y verificaciones realizadas por el equipo</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>_resolve_producto()</code><br/><span style="font-size:8pt; color:#64748b;">(<code>backend/main.py</code>)</span></td>
+        <td><em>"Escribe una función en Python que normalice acentos y busque el platillo más parecido en una lista de SQLAlchemy usando SequenceMatcher y un diccionario de sinónimos."</em></td>
+        <td>Se amplió manualmente el mapa de sinónimos para expresiones mexicanas (<em>chela</em>, <em>tacos gobernador</em>, <em>smash</em>), se agregó prioridad a productos con <code>disponible=True</code> y se validó con pruebas unitarias contra el platillo agotado.</td>
+      </tr>
+      <tr>
+        <td><code>get_ai_tools_schema()</code><br/><span style="font-size:8pt; color:#64748b;">(<code>backend/main.py</code>)</span></td>
+        <td><em>"Genera la estructura JSON Schema de Function Calling compatible con OpenAI/Vapi para consultar menú, crear orden y cancelar reservación."</em></td>
+        <td>Se ajustaron manualmente los campos obligatorios (incorporando <code>metodo_pago</code>), se agregaron las herramientas <code>consultar_info_restaurante</code> y <code>transferir_humano</code>, y se verificó su registro real en Vapi.ai mediante <code>setup_vapi.py</code>.</td>
+      </tr>
+      <tr>
+        <td><code>_convert_vapi_messages()</code><br/><span style="font-size:8pt; color:#64748b;">(<code>backend/main.py</code>)</span></td>
+        <td><em>"Convierte el arreglo artifact.messages del webhook end-of-call-report de Vapi.ai a objetos con rol cliente, ia y tool filtrando el mensaje system."</em></td>
+        <td>Se corrigió el parseo de marcas de tiempo en milisegundos, se implementó la lógica de emparejamiento por teléfono para evitar duplicados en el historial y se probó en llamadas reales desde celular.</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="callout success avoid-break">
+    <strong>Verificación final:</strong> Todo el código fuente entregado fue ejecutado y probado localmente con <code>FastAPI TestClient</code>, compilación de producción Angular (<code>ng build</code>), pruebas en vivo en navegador y llamadas telefónicas reales a través de Vapi.ai y Twilio.
+  </div>
+
+</body>
+</html>

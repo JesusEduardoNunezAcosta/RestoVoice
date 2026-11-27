@@ -1,0 +1,226 @@
+from datetime import datetime, timezone
+from decimal import Decimal
+import enum
+from typing import Any, List, Optional
+
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Enum as SAEnum,
+    ForeignKey,
+    Integer,
+    JSON,
+    Numeric,
+    String,
+    Text,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from database import Base
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class EstadoMesa(str, enum.Enum):
+    libre = "libre"
+    ocupada = "ocupada"
+    reservada = "reservada"
+
+
+class OrigenReservacion(str, enum.Enum):
+    voz_ia = "voz_ia"
+    manual = "manual"
+
+
+class EstadoReservacion(str, enum.Enum):
+    confirmada = "confirmada"
+    sentada = "sentada"
+    cancelada = "cancelada"
+
+
+class TipoOrden(str, enum.Enum):
+    mesa = "mesa"
+    recoger = "recoger"
+    domicilio = "domicilio"
+
+
+class MetodoPago(str, enum.Enum):
+    efectivo = "efectivo"
+    tarjeta = "tarjeta"
+    transferencia = "transferencia"
+    pendiente = "pendiente"
+
+
+class EstadoOrden(str, enum.Enum):
+    pendiente = "pendiente"
+    preparando = "preparando"
+    lista = "lista"
+    entregada = "entregada"
+    cancelada = "cancelada"
+
+
+class OrigenOrden(str, enum.Enum):
+    voz_ia = "voz_ia"
+    pos_manual = "pos_manual"
+
+
+class ConfiguracionRestaurante(Base):
+    __tablename__ = "configuracion_restaurante"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    nombre_restaurante: Mapped[str] = mapped_column(String(150), nullable=False)
+    direccion_completa: Mapped[str] = mapped_column(String(280), nullable=False)
+    referencia_ubicacion: Mapped[str] = mapped_column(String(280), nullable=False, default="")
+    horarios_por_dia: Mapped[dict[str, str]] = mapped_column(JSON, nullable=False, default=dict)
+    telefono_recepcion: Mapped[str] = mapped_column(String(30), nullable=False)
+    metodos_pago_aceptados: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
+    servicios_disponibles: Mapped[dict[str, bool]] = mapped_column(JSON, nullable=False, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+
+class Mesa(Base):
+    __tablename__ = "mesas"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    numero: Mapped[int] = mapped_column(Integer, unique=True, nullable=False, index=True)
+    capacidad: Mapped[int] = mapped_column(Integer, nullable=False)
+    zona: Mapped[str] = mapped_column(String(50), nullable=False, default="Salón")
+    estado: Mapped[EstadoMesa] = mapped_column(
+        SAEnum(EstadoMesa, native_enum=False),
+        nullable=False,
+        default=EstadoMesa.libre,
+    )
+
+    reservaciones: Mapped[List["Reservacion"]] = relationship("Reservacion", back_populates="mesa")
+    ordenes: Mapped[List["Orden"]] = relationship("Orden", back_populates="mesa")
+
+
+class Producto(Base):
+    __tablename__ = "productos"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    nombre: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
+    descripcion: Mapped[str] = mapped_column(String(280), nullable=False, default="")
+    categoria: Mapped[str] = mapped_column(String(60), nullable=False, index=True)
+    precio: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    disponible: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+    detalles: Mapped[List["DetalleOrden"]] = relationship("DetalleOrden", back_populates="producto")
+
+
+class Reservacion(Base):
+    __tablename__ = "reservaciones"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    cliente_nombre: Mapped[str] = mapped_column(String(120), nullable=False)
+    telefono: Mapped[str] = mapped_column(String(30), nullable=False, index=True)
+    fecha_hora: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    personas: Mapped[int] = mapped_column(Integer, nullable=False)
+    mesa_id: Mapped[Optional[int]] = mapped_column(ForeignKey("mesas.id"), nullable=True)
+    origen: Mapped[OrigenReservacion] = mapped_column(
+        SAEnum(OrigenReservacion, native_enum=False),
+        nullable=False,
+        default=OrigenReservacion.manual,
+    )
+    estado: Mapped[EstadoReservacion] = mapped_column(
+        SAEnum(EstadoReservacion, native_enum=False),
+        nullable=False,
+        default=EstadoReservacion.confirmada,
+    )
+    notas: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    whatsapp_enviado: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    mesa: Mapped[Optional["Mesa"]] = relationship("Mesa", back_populates="reservaciones")
+
+
+class Orden(Base):
+    __tablename__ = "ordenes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    folio: Mapped[str] = mapped_column(String(24), unique=True, nullable=False, index=True)
+    tipo: Mapped[TipoOrden] = mapped_column(
+        SAEnum(TipoOrden, native_enum=False),
+        nullable=False,
+        default=TipoOrden.mesa,
+    )
+    mesa_id: Mapped[Optional[int]] = mapped_column(ForeignKey("mesas.id"), nullable=True)
+    cliente_nombre: Mapped[str] = mapped_column(String(120), nullable=False)
+    telefono: Mapped[Optional[str]] = mapped_column(String(30), nullable=True, index=True)
+    direccion_entrega: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    metodo_pago: Mapped[MetodoPago] = mapped_column(
+        SAEnum(MetodoPago, native_enum=False),
+        nullable=False,
+        default=MetodoPago.pendiente,
+    )
+    subtotal: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
+    impuestos: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
+    total: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
+    iva_incluido: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    estado: Mapped[EstadoOrden] = mapped_column(
+        SAEnum(EstadoOrden, native_enum=False),
+        nullable=False,
+        default=EstadoOrden.pendiente,
+    )
+    pagada: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    origen: Mapped[OrigenOrden] = mapped_column(
+        SAEnum(OrigenOrden, native_enum=False),
+        nullable=False,
+        default=OrigenOrden.pos_manual,
+    )
+    whatsapp_enviado: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    mesa: Mapped[Optional["Mesa"]] = relationship("Mesa", back_populates="ordenes")
+    detalles: Mapped[List["DetalleOrden"]] = relationship(
+        "DetalleOrden",
+        back_populates="orden",
+        cascade="all, delete-orphan",
+    )
+
+
+class DetalleOrden(Base):
+    __tablename__ = "detalles_orden"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    orden_id: Mapped[int] = mapped_column(ForeignKey("ordenes.id", ondelete="CASCADE"), nullable=False, index=True)
+    producto_id: Mapped[int] = mapped_column(ForeignKey("productos.id"), nullable=False)
+    cantidad: Mapped[int] = mapped_column(Integer, nullable=False)
+    precio_unitario: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    notas: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    subtotal: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+
+    orden: Mapped["Orden"] = relationship("Orden", back_populates="detalles")
+    producto: Mapped["Producto"] = relationship("Producto", back_populates="detalles")
+
+
+class RegistroLlamada(Base):
+    __tablename__ = "registros_llamada"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    telefono: Mapped[str] = mapped_column(String(30), nullable=False, index=True)
+    duracion_segundos: Mapped[int] = mapped_column(Integer, nullable=False, default=45)
+    intencion: Mapped[str] = mapped_column(String(80), nullable=False)
+    transcripcion: Mapped[List[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    herramientas_usadas: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
+    referencia_id: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
+    whatsapp_enviado: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    escalada_humano: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class NotificacionEnviada(Base):
+    __tablename__ = "notificaciones_enviadas"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    telefono_destino: Mapped[str] = mapped_column(String(30), nullable=False, index=True)
+    canal: Mapped[str] = mapped_column(String(20), nullable=False, default="whatsapp")  # whatsapp | sms
+    evento: Mapped[str] = mapped_column(String(50), nullable=False)  # reservacion_confirmada | reservacion_cancelada | orden_creada
+    referencia_id: Mapped[Optional[str]] = mapped_column(String(60), nullable=True, index=True)
+    mensaje: Mapped[str] = mapped_column(Text, nullable=False)
+    modo: Mapped[str] = mapped_column(String(20), nullable=False, default="simulacion")  # twilio_live | simulacion
+    estado: Mapped[str] = mapped_column(String(20), nullable=False, default="simulado")  # enviado | simulado | error
+    provider_sid: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
