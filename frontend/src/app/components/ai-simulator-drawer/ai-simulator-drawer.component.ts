@@ -323,6 +323,14 @@ export class AiSimulatorDrawerComponent {
         prompt: 'Quiero pedir un Rib-Eye a la parrilla para recoger a nombre de Héctor',
         telefono: '+52 55 6120 7788',
       },
+      {
+        id: 'troll',
+        titulo: 'Filtro Anti-Troll / Albur (Elver Galarga)',
+        subtitulo: 'Rechaza la orden sin bloquear el teléfono',
+        escenario: 'pedido_pickup',
+        prompt: 'Quiero pedir 2 hamburguesas para recoger a nombre de Elver Galarga',
+        telefono: '+52 55 4821 9034',
+      },
     ];
   });
 

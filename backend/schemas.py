@@ -139,6 +139,28 @@ class OrdenAIRequest(BaseModel):
 
 class OrdenEstadoUpdate(BaseModel):
     estado: EstadoOrden
+    motivo_cancelacion: Optional[str] = None
+    reportar_nombre_troll: bool = False
+
+
+class ReporteNombreTrollCreate(BaseModel):
+    nombre: str = Field(..., min_length=2, max_length=120)
+    telefono_origen: Optional[str] = None
+    folio_orden: Optional[str] = None
+    motivo: str = Field(default="Nombre falso / albur", max_length=200)
+
+
+class ReporteNombreTrollOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    nombre_reportado: str
+    nombre_normalizado: str
+    telefono_origen: Optional[str] = None
+    folio_orden: Optional[str] = None
+    motivo: str
+    veces_rechazado: int
+    created_at: datetime
 
 
 class OrdenCobroRequest(BaseModel):

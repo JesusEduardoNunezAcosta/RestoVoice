@@ -4,6 +4,7 @@ import { firstValueFrom } from 'rxjs';
 import {
   ActiveView,
   AlertaTransferencia,
+  AntiTrollDataset,
   ConfiguracionRestaurante,
   EstadoOrden,
   Mesa,
@@ -13,6 +14,7 @@ import {
   Orden,
   Producto,
   RegistroLlamada,
+  ReporteNombreTroll,
   Reservacion,
   SimularLlamadaResponse,
   TipoOrden,
@@ -53,6 +55,7 @@ export class PosStoreService {
   readonly llamadas = signal<RegistroLlamada[]>([]);
   readonly notificaciones = signal<NotificacionEnviada[]>([]);
   readonly configuracion = signal<ConfiguracionRestaurante | null>(null);
+  readonly antiTrollDataset = signal<AntiTrollDataset | null>(null);
   readonly aiToolsSchema = signal<Record<string, unknown> | null>(null);
   readonly metricas = signal<MetricasTurno>({
     ventas_dia: 0,
@@ -93,6 +96,7 @@ export class PosStoreService {
         this.loadLlamadas(),
         this.loadNotificaciones(),
         this.loadConfiguracion(),
+        this.loadAntiTrollDataset(),
         this.loadMetricas(),
         this.loadAiToolsSchema(),
       ]);
@@ -226,6 +230,20 @@ export class PosStoreService {
         );
         break;
       }
+      case 'alerta_spam': {
+        this.pushToast(
+          data.titulo || 'Orden sospechosa rechazada (Anti-Troll)',
+          `${data.telefono ?? ''} · ${data.motivo ?? ''}`,
+          'warning'
+        );
+        void this.loadAntiTrollDataset();
+        break;
+      }
+      case 'troll_reportado':
+      case 'troll_reporte_eliminado': {
+        void this.loadAntiTrollDataset();
+        break;
+      }
       case 'metricas_actualizadas': {
         this.metricas.set(data as MetricasTurno);
         break;
@@ -309,6 +327,40 @@ export class PosStoreService {
     this.configuracion.set(data);
   }
 
+  async loadAntiTrollDataset(): Promise<void> {
+    const data = await firstValueFrom(this.http.get<AntiTrollDataset>('/api/anti-troll/dataset'));
+    this.antiTrollDataset.set(data);
+  }
+
+  async reportarNombreTroll(payload: {
+    nombre: string;
+    motivo?: string;
+    telefono_origen?: string | null;
+    folio_orden?: string | null;
+  }): Promise<ReporteNombreTroll> {
+    const created = await firstValueFrom(
+      this.http.post<ReporteNombreTroll>('/api/anti-troll/reportar', {
+        nombre: payload.nombre,
+        motivo: payload.motivo || 'Nombre falso / albur',
+        telefono_origen: payload.telefono_origen ?? null,
+        folio_orden: payload.folio_orden ?? null,
+      })
+    );
+    await this.loadAntiTrollDataset();
+    this.pushToast(
+      'Nombre reportado al filtro anti-albur',
+      `«${created.nombre_reportado}» fue agregado al dataset (no se bloqueó ningún teléfono).`,
+      'warning'
+    );
+    return created;
+  }
+
+  async eliminarReporteTroll(reporteId: number): Promise<void> {
+    await firstValueFrom(this.http.delete(`/api/anti-troll/reportes/${reporteId}`));
+    await this.loadAntiTrollDataset();
+    this.pushToast('Reporte eliminado', 'El nombre fue retirado de la lista de reportes.', 'success');
+  }
+
   async loadMetricas(): Promise<void> {
     const data = await firstValueFrom(this.http.get<MetricasTurno>('/api/metrics'));
     this.metricas.set(data);
@@ -381,12 +433,25 @@ export class PosStoreService {
     return orden;
   }
 
-  async avanzarEstadoOrden(ordenId: number, estado: EstadoOrden): Promise<Orden> {
+  async avanzarEstadoOrden(
+    ordenId: number,
+    estado: EstadoOrden,
+    opts?: { motivo_cancelacion?: string; reportar_nombre_troll?: boolean }
+  ): Promise<Orden> {
     const updated = await firstValueFrom(
-      this.http.patch<Orden>(`/api/ordenes/${ordenId}/estado`, { estado })
+      this.http.patch<Orden>(`/api/ordenes/${ordenId}/estado`, {
+        estado,
+        motivo_cancelacion: opts?.motivo_cancelacion ?? null,
+        reportar_nombre_troll: opts?.reportar_nombre_troll ?? false,
+      })
     );
     this.upsertOrden(updated);
-    await this.loadMetricas();
+    await Promise.all([
+      this.loadMetricas(),
+      this.loadMesas(),
+      this.loadNotificaciones(),
+      opts?.reportar_nombre_troll ? this.loadAntiTrollDataset() : Promise.resolve(),
+    ]);
     return updated;
   }
 

@@ -287,5 +287,51 @@ class NotificationService:
             mensaje=mensaje,
         )
 
+    def send_order_status_update(
+        self,
+        *,
+        folio: str,
+        cliente_nombre: str,
+        telefono: str,
+        estado: str,
+        tipo: str,
+        restaurante: str = "RestoVoice Bistro",
+        motivo: Optional[str] = None,
+    ) -> dict:
+        entrega_txt = "recoger en barra" if tipo == "recoger" else ("entrega a domicilio" if tipo == "domicilio" else "servir en tu mesa")
+        if estado == "preparando":
+            mensaje = (
+                f"Hola {cliente_nombre}, tu pedido {folio} en {restaurante} ya está EN PREPARACIÓN en cocina. "
+                "Te avisaremos en cuanto esté listo."
+            )
+            evento = "orden_preparando"
+        elif estado == "lista":
+            mensaje = (
+                f"¡Buenas noticias {cliente_nombre}! Tu pedido {folio} en {restaurante} ya está LISTO para {entrega_txt}."
+            )
+            evento = "orden_lista"
+        elif estado == "entregada":
+            mensaje = (
+                f"¡Gracias por tu compra {cliente_nombre}! Tu pedido {folio} en {restaurante} fue ENTREGADO. ¡Buen provecho!"
+            )
+            evento = "orden_entregada"
+        elif estado == "cancelada":
+            motivo_txt = f" ({motivo})" if motivo else ""
+            mensaje = (
+                f"Hola {cliente_nombre}, tu pedido {folio} en {restaurante} ha sido CANCELADO{motivo_txt}. "
+                "Si necesitas ayuda, contáctanos."
+            )
+            evento = "orden_cancelada"
+        else:
+            mensaje = f"Actualización de tu pedido {folio} en {restaurante}: estado {estado}."
+            evento = f"orden_{estado}"
+
+        return self.dispatch_and_record(
+            telefono=telefono,
+            evento=evento,
+            referencia_id=folio,
+            mensaje=mensaje,
+        )
+
 
 notification_service = NotificationService()

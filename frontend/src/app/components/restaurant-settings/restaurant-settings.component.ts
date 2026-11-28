@@ -13,7 +13,9 @@ import {
   PhoneForwarded,
   Plus,
   Save,
+  ShieldAlert,
   Sun,
+  Trash2,
   Truck,
   Wifi,
   X,
@@ -239,6 +241,104 @@ import { PosStoreService } from '../../services/pos-store.service';
               }
             </div>
           </div>
+
+          <!-- Anti-Troll / Dataset de Albures (Sin bloqueo de teléfonos) -->
+          @if (store.antiTrollDataset(); as ds) {
+            <div class="pos-card rounded-2xl overflow-hidden">
+              <div class="px-5 py-3.5 border-b border-slate-200 bg-amber-50/80 flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2">
+                  <lucide-icon [img]="icons.ShieldAlert" class="w-4 h-4 text-amber-700"></lucide-icon>
+                  <h2 class="text-sm font-bold text-amber-950">Control Anti-Troll y Dataset de Albures</h2>
+                </div>
+                <span class="tabular-nums text-[11px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-200">
+                  {{ ds.total_base + ds.reportados.length }} patrones
+                </span>
+              </div>
+
+              <div class="p-4 space-y-3.5">
+                <div class="flex flex-wrap gap-1.5 text-[11px] font-semibold">
+                  <span class="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700">
+                    Dataset base: {{ ds.total_base }} albures/bromas
+                  </span>
+                  <span class="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 tabular-nums">
+                    Máx. {{ ds.max_articulos_orden }} pzas · \${{ ds.max_monto_mxn }} MXN
+                  </span>
+                  <span class="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200">
+                    Sin bloqueo de teléfonos (solo rechaza la orden)
+                  </span>
+                </div>
+
+                <!-- Reportar nuevo nombre falso / albur -->
+                <div class="flex items-center gap-2">
+                  <input
+                    type="text"
+                    [(ngModel)]="newTrollName"
+                    (keyup.enter)="reportNewTroll()"
+                    placeholder="Reportar nombre falso o albur (ej. Rosa Melcacho)..."
+                    class="flex-1 h-10 px-3 rounded-xl border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-amber-400/30"
+                  />
+                  <button
+                    type="button"
+                    (click)="reportNewTroll()"
+                    class="min-h-[40px] px-3 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold flex items-center gap-1 shrink-0"
+                  >
+                    <lucide-icon [img]="icons.Plus" class="w-3.5 h-3.5"></lucide-icon>
+                    Reportar
+                  </button>
+                </div>
+
+                <!-- Lista de nombres reportados por el equipo -->
+                @if (ds.reportados.length > 0) {
+                  <div class="space-y-1.5 max-h-40 overflow-y-auto">
+                    <div class="text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+                      Reportados por el personal ({{ ds.reportados.length }})
+                    </div>
+                    @for (rep of ds.reportados; track rep.id) {
+                      <div class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-amber-50/50 border border-amber-200/70 text-xs">
+                        <div class="min-w-0">
+                          <span class="font-bold text-slate-900">{{ rep.nombre_reportado }}</span>
+                          <span class="text-slate-500 ml-1.5">· {{ rep.motivo }}</span>
+                          @if (rep.veces_rechazado > 0) {
+                            <span class="tabular-nums ml-1.5 px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-bold">
+                              {{ rep.veces_rechazado }} rechazos
+                            </span>
+                          }
+                        </div>
+                        <button
+                          type="button"
+                          (click)="store.eliminarReporteTroll(rep.id)"
+                          title="Quitar reporte"
+                          class="text-slate-400 hover:text-rose-600 p-1 shrink-0"
+                        >
+                          <lucide-icon [img]="icons.Trash2" class="w-3.5 h-3.5"></lucide-icon>
+                        </button>
+                      </div>
+                    }
+                  </div>
+                }
+
+                <!-- Preview colapsable del dataset base -->
+                <div>
+                  <button
+                    type="button"
+                    (click)="showBaseDataset.set(!showBaseDataset())"
+                    class="text-xs font-semibold text-indigo-600 hover:text-indigo-800 underline underline-offset-4"
+                  >
+                    {{ showBaseDataset() ? 'Ocultar dataset base de albures' : 'Ver dataset base (' + ds.total_base + ' nombres)' }}
+                  </button>
+                  @if (showBaseDataset()) {
+                    <div class="mt-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200 max-h-36 overflow-y-auto flex flex-wrap gap-1">
+                      @for (name of ds.nombres_base; track name) {
+                        <span class="px-2 py-0.5 rounded bg-white border border-slate-200 text-[10px] text-slate-600">
+                          {{ name }}
+                        </span>
+                      }
+                    </div>
+                  }
+                </div>
+              </div>
+            </div>
+          }
         </div>
       </div>
     </div>
@@ -258,7 +358,12 @@ export class RestaurantSettingsComponent {
     X,
     Clock,
     MessageCircle,
+    ShieldAlert,
+    Trash2,
   };
+
+  readonly showBaseDataset = signal<boolean>(false);
+  newTrollName = '';
 
   readonly dayKeys = [
     { key: 'lunes', label: 'Lunes' },
@@ -321,6 +426,13 @@ export class RestaurantSettingsComponent {
 
   removePaymentMethod(index: number): void {
     this.metodosPago = this.metodosPago.filter((_, i) => i !== index);
+  }
+
+  async reportNewTroll(): Promise<void> {
+    const nombre = this.newTrollName.trim();
+    if (!nombre) return;
+    await this.store.reportarNombreTroll({ nombre, motivo: 'Reportado manualmente (albur / broma)' });
+    this.newTrollName = '';
   }
 
   async save(): Promise<void> {

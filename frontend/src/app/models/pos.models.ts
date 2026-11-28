@@ -42,6 +42,28 @@ export interface AlertaTransferencia {
   llamada_id: number;
 }
 
+export interface ReporteNombreTroll {
+  id: number;
+  nombre_reportado: string;
+  nombre_normalizado: string;
+  telefono_origen?: string | null;
+  folio_orden?: string | null;
+  motivo: string;
+  veces_rechazado: number;
+  created_at: string;
+}
+
+export interface AntiTrollDataset {
+  total_base: number;
+  total_palabras_ofensivas: number;
+  max_articulos_orden: number;
+  max_monto_mxn: number;
+  max_activas_por_telefono: number;
+  bloqueo_telefonos_activo: boolean;
+  nombres_base: string[];
+  reportados: ReporteNombreTroll[];
+}
+
 export interface Producto {
   id: number;
   nombre: string;

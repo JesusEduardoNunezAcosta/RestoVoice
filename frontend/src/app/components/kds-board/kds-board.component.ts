@@ -1,5 +1,6 @@
 import { Component, OnDestroy, computed, inject, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
+import { FormsModule } from '@angular/forms';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -9,9 +10,12 @@ import {
   LucideAngularModule,
   Monitor,
   PhoneCall,
+  ShieldAlert,
   Store,
   Truck,
   UtensilsCrossed,
+  X,
+  XCircle,
 } from 'lucide-angular';
 import { PosStoreService } from '../../services/pos-store.service';
 import { EstadoOrden, Orden } from '../../models/pos.models';
@@ -19,7 +23,7 @@ import { EstadoOrden, Orden } from '../../models/pos.models';
 @Component({
   selector: 'app-kds-board',
   standalone: true,
-  imports: [CommonModule, LucideAngularModule],
+  imports: [CommonModule, FormsModule, LucideAngularModule],
   template: `
     <div class="p-4 lg:p-6 space-y-5 max-w-[1600px] mx-auto">
       <!-- KDS Header & Filter Tabs -->
@@ -181,13 +185,13 @@ import { EstadoOrden, Orden } from '../../models/pos.models';
                 </div>
               </div>
 
-              <!-- One-Tap Workflow Action Footer -->
-              <div class="p-3.5 bg-slate-50 border-t border-slate-100">
+              <!-- One-Tap Workflow Action Footer + Cancel Button -->
+              <div class="p-3.5 bg-slate-50 border-t border-slate-100 flex items-center gap-2">
                 @if (orden.estado === 'pendiente') {
                   <button
                     type="button"
                     (click)="advance(orden, 'preparando')"
-                    class="tactile-btn w-full rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm"
+                    class="tactile-btn flex-1 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm"
                   >
                     <lucide-icon [img]="icons.Flame" class="w-4 h-4"></lucide-icon>
                     Iniciar Preparación
@@ -196,7 +200,7 @@ import { EstadoOrden, Orden } from '../../models/pos.models';
                   <button
                     type="button"
                     (click)="advance(orden, 'lista')"
-                    class="tactile-btn w-full rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm"
+                    class="tactile-btn flex-1 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm"
                   >
                     <lucide-icon [img]="icons.CheckCircle2" class="w-4 h-4"></lucide-icon>
                     Marcar Lista
@@ -205,18 +209,113 @@ import { EstadoOrden, Orden } from '../../models/pos.models';
                   <button
                     type="button"
                     (click)="advance(orden, 'entregada')"
-                    class="tactile-btn w-full rounded-xl bg-[#18181B] hover:bg-zinc-800 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm"
+                    class="tactile-btn flex-1 rounded-xl bg-[#18181B] hover:bg-zinc-800 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm"
                   >
                     <lucide-icon [img]="icons.CheckCircle2" class="w-4 h-4"></lucide-icon>
                     Entregada
                   </button>
                 }
+
+                <button
+                  type="button"
+                  (click)="openCancelModal(orden)"
+                  title="Cancelar comanda"
+                  class="tactile-btn px-3.5 rounded-xl bg-white border border-rose-200 hover:bg-rose-50 text-rose-600 text-xs font-bold flex items-center justify-center gap-1.5 shrink-0"
+                >
+                  <lucide-icon [img]="icons.XCircle" class="w-4 h-4"></lucide-icon>
+                  <span class="hidden sm:inline">Cancelar</span>
+                </button>
               </div>
             </article>
           }
         </div>
       }
     </div>
+
+    <!-- MODAL DE CANCELACIÓN Y REPORTE DE ALBUR / SPAM -->
+    @if (cancelTarget(); as ord) {
+      <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
+        <div class="fixed inset-0 bg-slate-900/50 backdrop-blur-[2px]" (click)="closeCancelModal()"></div>
+        <div class="relative z-10 w-full max-w-md bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden animate-fade-in-up">
+          <div class="px-5 py-4 border-b border-slate-200 bg-rose-50 flex items-center justify-between">
+            <div class="flex items-center gap-2.5">
+              <lucide-icon [img]="icons.XCircle" class="w-5 h-5 text-rose-600"></lucide-icon>
+              <div>
+                <h3 class="text-sm font-extrabold text-rose-950">Cancelar Comanda {{ ord.folio }}</h3>
+                <p class="text-xs text-rose-700">{{ ord.cliente_nombre }} · {{ ord.total | currency : 'MXN' : 'symbol-narrow' : '1.2-2' }}</p>
+              </div>
+            </div>
+            <button type="button" (click)="closeCancelModal()" class="w-9 h-9 rounded-lg hover:bg-rose-100 flex items-center justify-center text-rose-700">
+              <lucide-icon [img]="icons.X" class="w-4 h-4"></lucide-icon>
+            </button>
+          </div>
+
+          <div class="p-5 space-y-4">
+            <div>
+              <div class="text-xs font-semibold text-slate-600 mb-2">Motivo de cancelación</div>
+              <div class="flex flex-wrap gap-1.5">
+                @for (reason of cancelReasons; track reason) {
+                  <button
+                    type="button"
+                    (click)="selectCancelReason(reason)"
+                    class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition-all"
+                    [ngClass]="
+                      cancelMotivo === reason
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    "
+                  >
+                    {{ reason }}
+                  </button>
+                }
+              </div>
+              <input
+                type="text"
+                [(ngModel)]="cancelMotivo"
+                placeholder="Motivo personalizado..."
+                class="w-full h-10 mt-2.5 px-3 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/20"
+              />
+            </div>
+
+            <!-- Reportar nombre falso / albur (NO bloquea el teléfono) -->
+            <label class="flex items-start gap-3 p-3.5 rounded-xl border border-amber-200 bg-amber-50/70 cursor-pointer">
+              <input
+                type="checkbox"
+                [(ngModel)]="reportarComoAlbur"
+                class="mt-0.5 w-4 h-4 accent-amber-600 rounded"
+              />
+              <div class="text-xs">
+                <div class="font-bold text-amber-950 flex items-center gap-1.5">
+                  <lucide-icon [img]="icons.ShieldAlert" class="w-3.5 h-3.5 text-amber-600"></lucide-icon>
+                  Reportar «{{ ord.cliente_nombre }}» como nombre falso / albur
+                </div>
+                <p class="text-amber-800 mt-0.5 leading-relaxed">
+                  Se agregará al dataset anti-troll para rechazar futuras órdenes con ese nombre (sin bloquear el teléfono).
+                </p>
+              </div>
+            </label>
+
+            <div class="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                (click)="closeCancelModal()"
+                class="tactile-btn flex-1 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-sm font-semibold"
+              >
+                Volver
+              </button>
+              <button
+                type="button"
+                [disabled]="canceling()"
+                (click)="confirmCancel()"
+                class="tactile-btn flex-1 rounded-xl bg-[#EF4444] hover:bg-rose-600 text-white text-sm font-bold disabled:opacity-50"
+              >
+                {{ canceling() ? 'Cancelando...' : 'Confirmar Cancelación' }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    }
   `,
 })
 export class KdsBoardComponent implements OnDestroy {
@@ -233,7 +332,23 @@ export class KdsBoardComponent implements OnDestroy {
     AlertTriangle,
     Flame,
     CheckCircle2,
+    ShieldAlert,
+    X,
+    XCircle,
   };
+
+  readonly cancelReasons = [
+    'Nombre falso / albur',
+    'Pedido broma / spam',
+    'Cliente canceló',
+    'Producto agotado',
+    'Error de captura',
+  ];
+
+  readonly cancelTarget = signal<Orden | null>(null);
+  readonly canceling = signal<boolean>(false);
+  cancelMotivo = 'Cliente canceló';
+  reportarComoAlbur = false;
 
   readonly tabs: Array<{ id: 'todas' | EstadoOrden; label: string }> = [
     { id: 'todas', label: 'Todas Activas' },
@@ -310,10 +425,49 @@ export class KdsBoardComponent implements OnDestroy {
       lista: 'lista para entregar',
       entregada: 'marcada como entregada',
     };
+    const smsHint = orden.telefono ? ' · SMS de seguimiento enviado' : '';
     this.store.pushToast(
       `Orden ${orden.folio} actualizada`,
-      `Comanda ${labels[nextState] ?? nextState}.`,
+      `Comanda ${labels[nextState] ?? nextState}${smsHint}.`,
       nextState === 'lista' || nextState === 'entregada' ? 'success' : 'warning'
     );
+  }
+
+  openCancelModal(orden: Orden): void {
+    this.cancelTarget.set(orden);
+    this.cancelMotivo = 'Cliente canceló';
+    this.reportarComoAlbur = false;
+  }
+
+  closeCancelModal(): void {
+    this.cancelTarget.set(null);
+  }
+
+  selectCancelReason(reason: string): void {
+    this.cancelMotivo = reason;
+    if (reason.toLowerCase().includes('albur') || reason.toLowerCase().includes('broma')) {
+      this.reportarComoAlbur = true;
+    }
+  }
+
+  async confirmCancel(): Promise<void> {
+    const ord = this.cancelTarget();
+    if (!ord) return;
+    this.canceling.set(true);
+    try {
+      await this.store.avanzarEstadoOrden(ord.id, 'cancelada', {
+        motivo_cancelacion: this.cancelMotivo.trim() || 'Cancelada en cocina',
+        reportar_nombre_troll: this.reportarComoAlbur,
+      });
+      const extra = this.reportarComoAlbur
+        ? ` · Nombre «${ord.cliente_nombre}» reportado al filtro anti-albur.`
+        : ord.telefono
+          ? ' · SMS de cancelación enviado.'
+          : '.';
+      this.store.pushToast(`Comanda ${ord.folio} cancelada`, `${this.cancelMotivo}${extra}`, 'warning');
+      this.closeCancelModal();
+    } finally {
+      this.canceling.set(false);
+    }
   }
 }

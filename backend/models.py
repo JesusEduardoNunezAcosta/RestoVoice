@@ -224,3 +224,16 @@ class NotificacionEnviada(Base):
     estado: Mapped[str] = mapped_column(String(20), nullable=False, default="simulado")  # enviado | simulado | error
     provider_sid: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class ReporteNombreTroll(Base):
+    __tablename__ = "reportes_nombres_troll"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    nombre_reportado: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
+    nombre_normalizado: Mapped[str] = mapped_column(String(120), unique=True, nullable=False, index=True)
+    telefono_origen: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    folio_orden: Mapped[Optional[str]] = mapped_column(String(24), nullable=True)
+    motivo: Mapped[str] = mapped_column(String(200), nullable=False, default="Nombre falso / albur")
+    veces_rechazado: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)

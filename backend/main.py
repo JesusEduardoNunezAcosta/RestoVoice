@@ -28,6 +28,7 @@ from models import (
     OrigenReservacion,
     Producto,
     RegistroLlamada,
+    ReporteNombreTroll,
     Reservacion,
     TipoOrden,
 )
@@ -48,6 +49,8 @@ from schemas import (
     ProductoDisponibilidadUpdate,
     ProductoOut,
     RegistroLlamadaOut,
+    ReporteNombreTrollCreate,
+    ReporteNombreTrollOut,
     ReservacionAIRequest,
     ReservacionCreate,
     ReservacionOut,
@@ -181,6 +184,219 @@ async def _bg_send_order_confirmation(
         restaurante=restaurante,
     )
     await ws_manager.broadcast("notificacion_enviada", notif)
+
+
+async def _bg_send_order_status_update(
+    *,
+    folio: str,
+    cliente_nombre: str,
+    telefono: str,
+    estado: str,
+    tipo: str,
+    restaurante: str,
+    motivo: Optional[str] = None,
+) -> None:
+    notif = notification_service.send_order_status_update(
+        folio=folio,
+        cliente_nombre=cliente_nombre,
+        telefono=telefono,
+        estado=estado,
+        tipo=tipo,
+        restaurante=restaurante,
+        motivo=motivo,
+    )
+    await ws_manager.broadcast("notificacion_enviada", notif)
+
+
+# ---------------------------------------------------------------------------
+# Escudo Anti-Spam / Anti-Troll (Sin bloquear teléfonos: solo rechaza la orden)
+# ---------------------------------------------------------------------------
+import json as _json_module
+from pathlib import Path as _DatasetPath
+
+MAX_AI_ORDER_ITEMS = 15
+MAX_AI_SINGLE_ITEM_QTY = 10
+MAX_AI_ORDER_TOTAL_MXN = Decimal("3500.00")
+MAX_ACTIVE_UNPAID_PER_PHONE = 2
+
+
+def _norm_basic(text: str) -> str:
+    s = unicodedata.normalize("NFKD", text.lower().strip())
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _load_anti_troll_dataset() -> tuple[list[str], list[str]]:
+    ds_file = _DatasetPath(__file__).resolve().parent / "anti_troll_dataset.json"
+    if not ds_file.is_file():
+        return [], []
+    with open(ds_file, "r", encoding="utf-8") as f:
+        data = _json_module.load(f)
+    nombres = [_norm_basic(x) for x in data.get("nombres_albur_y_broma", []) if _norm_basic(x)]
+    palabras = [_norm_basic(x) for x in data.get("palabras_ofensivas_o_spam", []) if _norm_basic(x)]
+    return nombres, palabras
+
+
+ANTI_TROLL_BASE_NAMES, ANTI_TROLL_BASE_WORDS = _load_anti_troll_dataset()
+
+
+def _phone_key(phone: Optional[str]) -> str:
+    d = _digits(phone)
+    return d[-10:] if len(d) >= 10 else d
+
+
+def _report_troll_name_in_db(
+    db: Session,
+    *,
+    nombre: str,
+    telefono_origen: Optional[str] = None,
+    folio_orden: Optional[str] = None,
+    motivo: str = "Nombre falso / albur",
+) -> ReporteNombreTroll:
+    norm_name = _norm(nombre)
+    if len(norm_name) < 2:
+        raise HTTPException(status_code=400, detail="Ingresa un nombre válido para reportar.")
+    existing = db.query(ReporteNombreTroll).filter(ReporteNombreTroll.nombre_normalizado == norm_name).first()
+    if existing:
+        existing.motivo = motivo.strip() or existing.motivo
+        if telefono_origen:
+            existing.telefono_origen = telefono_origen
+        if folio_orden:
+            existing.folio_orden = folio_orden
+        db.commit()
+        db.refresh(existing)
+        return existing
+
+    entry = ReporteNombreTroll(
+        nombre_reportado=nombre.strip(),
+        nombre_normalizado=norm_name,
+        telefono_origen=telefono_origen.strip() if telefono_origen else None,
+        folio_orden=folio_orden,
+        motivo=motivo.strip() or "Nombre falso / albur",
+    )
+    db.add(entry)
+    db.commit()
+    db.refresh(entry)
+    return entry
+
+
+def _match_troll_or_albur(db: Session, cliente_nombre: str) -> tuple[bool, Optional[str], Optional[ReporteNombreTroll]]:
+    norm_name = _norm(cliente_nombre)
+    if not norm_name:
+        return False, None, None
+
+    # 1. Revisar nombres reportados por el personal en BD
+    reported_rows = db.query(ReporteNombreTroll).all()
+    for rep in reported_rows:
+        rn = rep.nombre_normalizado
+        if rn and (rn == norm_name or rn in norm_name or SequenceMatcher(None, rn, norm_name).ratio() >= 0.86):
+            return True, f"Nombre previamente reportado ('{rep.nombre_reportado}')", rep
+
+    # 2. Revisar dataset base de albures y bromas mexicanas
+    for base_name in ANTI_TROLL_BASE_NAMES:
+        if base_name == norm_name or base_name in norm_name:
+            return True, f"Coincide con dataset anti-albur ('{base_name}')", None
+        if len(base_name) >= 7 and SequenceMatcher(None, base_name, norm_name).ratio() >= 0.85:
+            return True, f"Coincidencia difusa con dataset anti-albur ('{base_name}')", None
+
+    # 3. Revisar palabras ofensivas o de spam
+    tokens = norm_name.split()
+    for bad in ANTI_TROLL_BASE_WORDS:
+        if any(bad in tok for tok in tokens):
+            return True, f"Contiene término ofensivo o de broma ('{bad}')", None
+
+    return False, None, None
+
+
+async def _validate_anti_spam_ai_order(
+    db: Session,
+    *,
+    telefono: str,
+    cliente_nombre: str,
+    items: list[dict[str, Any]],
+) -> None:
+    key = _phone_key(telefono)
+
+    # 1. Detector de nombres falsos / albures (NO bloquea el número, solo rechaza esta orden)
+    is_troll, reason_detail, rep_row = _match_troll_or_albur(db, cliente_nombre)
+    if is_troll:
+        if rep_row is not None:
+            rep_row.veces_rechazado += 1
+            db.commit()
+        await ws_manager.broadcast(
+            "alerta_spam",
+            {
+                "titulo": "Orden no tomada: nombre falso o albur detectado",
+                "telefono": telefono,
+                "motivo": f"Nombre '{cliente_nombre}' · {reason_detail}",
+            },
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="No pudimos registrar la orden con ese nombre porque parece ser una broma o albur. Por favor indícanos tu nombre real para tomar tu pedido.",
+        )
+
+    # 2. Límites de cantidad de artículos anti-troll (sin bloquear número)
+    total_qty = sum(int(i.get("cantidad", 1)) for i in items)
+    max_single = max((int(i.get("cantidad", 1)) for i in items), default=0)
+    if total_qty > MAX_AI_ORDER_ITEMS or max_single > MAX_AI_SINGLE_ITEM_QTY:
+        await ws_manager.broadcast(
+            "alerta_spam",
+            {
+                "titulo": "Orden no tomada: cantidad inusual (Anti-Troll)",
+                "telefono": telefono,
+                "motivo": f"Intentó ordenar {total_qty} artículos en un solo pedido telefónico.",
+            },
+        )
+        raise HTTPException(
+            status_code=400,
+            detail=f"Por seguridad, pedidos telefónicos de más de {MAX_AI_ORDER_ITEMS} artículos requieren confirmación directa con un encargado en recepción.",
+        )
+
+    # 3. Límite de monto máximo telefónico sin pago previo
+    estimated_sum = Decimal("0.00")
+    for raw_item in items:
+        prod = _resolve_producto(db, raw_item.get("producto_id"), raw_item.get("nombre_producto"))
+        estimated_sum += Decimal(prod.precio) * int(raw_item.get("cantidad", 1))
+    estimated_total = _q2(estimated_sum * (Decimal("1.00") + IVA_RATE))
+    if estimated_total > MAX_AI_ORDER_TOTAL_MXN:
+        await ws_manager.broadcast(
+            "alerta_spam",
+            {
+                "titulo": "Orden no tomada: monto superior al límite telefónico",
+                "telefono": telefono,
+                "motivo": f"Monto estimado ${estimated_total:.2f} MXN supera el tope (${MAX_AI_ORDER_TOTAL_MXN:.2f}).",
+            },
+        )
+        raise HTTPException(
+            status_code=400,
+            detail=f"Por seguridad, pedidos telefónicos mayores a ${MAX_AI_ORDER_TOTAL_MXN:.0f} MXN requieren validación con recepción.",
+        )
+
+    # 4. Control anti-flood: máximo 2 órdenes activas sin pagar simultáneas (sin bloquear número)
+    active_orders = (
+        db.query(Orden)
+        .filter(
+            Orden.pagada == False,  # noqa: E712
+            Orden.estado.in_([EstadoOrden.pendiente, EstadoOrden.preparando, EstadoOrden.lista]),
+        )
+        .all()
+    )
+    same_phone_active = [o for o in active_orders if key and _phone_key(o.telefono) == key]
+    if len(same_phone_active) >= MAX_ACTIVE_UNPAID_PER_PHONE:
+        await ws_manager.broadcast(
+            "alerta_spam",
+            {
+                "titulo": "Orden no tomada: límite de pedidos activos alcanzado",
+                "telefono": telefono,
+                "motivo": f"Ya tiene {len(same_phone_active)} órdenes activas sin pagar en cocina.",
+            },
+        )
+        raise HTTPException(
+            status_code=429,
+            detail=f"Ya tienes {len(same_phone_active)} pedidos activos en cocina en este momento. Espera a que sean entregados o comunícate con recepción para agregar más.",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -663,6 +879,50 @@ def list_notificaciones(db: Session = Depends(get_db)):
 
 
 # ---------------------------------------------------------------------------
+# Control Anti-Troll / Dataset de Nombres Falsos y Albures (Sin bloqueo de teléfonos)
+# ---------------------------------------------------------------------------
+@app.get("/api/anti-troll/dataset")
+def get_anti_troll_dataset(db: Session = Depends(get_db)):
+    reportes = db.query(ReporteNombreTroll).order_by(desc(ReporteNombreTroll.created_at)).all()
+    return {
+        "total_base": len(ANTI_TROLL_BASE_NAMES),
+        "total_palabras_ofensivas": len(ANTI_TROLL_BASE_WORDS),
+        "max_articulos_orden": MAX_AI_ORDER_ITEMS,
+        "max_monto_mxn": float(MAX_AI_ORDER_TOTAL_MXN),
+        "max_activas_por_telefono": MAX_ACTIVE_UNPAID_PER_PHONE,
+        "bloqueo_telefonos_activo": False,
+        "nombres_base": ANTI_TROLL_BASE_NAMES,
+        "reportados": [ReporteNombreTrollOut.model_validate(r).model_dump(mode="json") for r in reportes],
+    }
+
+
+@app.post("/api/anti-troll/reportar", response_model=ReporteNombreTrollOut, status_code=201)
+async def reportar_nombre_troll(body: ReporteNombreTrollCreate, db: Session = Depends(get_db)):
+    entry = _report_troll_name_in_db(
+        db,
+        nombre=body.nombre,
+        telefono_origen=body.telefono_origen,
+        folio_orden=body.folio_orden,
+        motivo=body.motivo,
+    )
+    out = ReporteNombreTrollOut.model_validate(entry)
+    await ws_manager.broadcast("troll_reportado", out.model_dump(mode="json"))
+    return out
+
+
+@app.delete("/api/anti-troll/reportes/{reporte_id}")
+async def eliminar_reporte_troll(reporte_id: int, db: Session = Depends(get_db)):
+    entry = db.query(ReporteNombreTroll).filter(ReporteNombreTroll.id == reporte_id).first()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Reporte no encontrado.")
+    nombre = entry.nombre_reportado
+    db.delete(entry)
+    db.commit()
+    await ws_manager.broadcast("troll_reporte_eliminado", {"id": reporte_id, "nombre": nombre})
+    return {"ok": True, "id": reporte_id, "nombre": nombre}
+
+
+# ---------------------------------------------------------------------------
 # POS Endpoints: Productos
 # ---------------------------------------------------------------------------
 @app.get("/api/productos", response_model=List[ProductoOut])
@@ -782,7 +1042,12 @@ async def create_orden_pos(body: OrdenCreate, db: Session = Depends(get_db)):
 
 
 @app.patch("/api/ordenes/{orden_id}/estado", response_model=OrdenOut)
-async def update_orden_estado(orden_id: int, body: OrdenEstadoUpdate, db: Session = Depends(get_db)):
+async def update_orden_estado(
+    orden_id: int,
+    body: OrdenEstadoUpdate,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
     orden = (
         db.query(Orden)
         .options(joinedload(Orden.detalles).joinedload(DetalleOrden.producto), joinedload(Orden.mesa))
@@ -791,11 +1056,62 @@ async def update_orden_estado(orden_id: int, body: OrdenEstadoUpdate, db: Sessio
     )
     if not orden:
         raise HTTPException(status_code=404, detail="Orden no encontrada.")
+
+    prev_estado = orden.estado
     orden.estado = body.estado
+
+    # Si se cancela una comanda de mesa, liberar la mesa si no quedan otras cuentas activas sin pagar
+    mesa_actualizada: Optional[Mesa] = None
+    if body.estado == EstadoOrden.cancelada and orden.mesa:
+        other_unpaid = (
+            db.query(Orden)
+            .filter(
+                Orden.mesa_id == orden.mesa.id,
+                Orden.id != orden.id,
+                Orden.pagada == False,  # noqa: E712
+                Orden.estado != EstadoOrden.cancelada,
+            )
+            .count()
+        )
+        if other_unpaid == 0:
+            orden.mesa.estado = EstadoMesa.libre
+            mesa_actualizada = orden.mesa
+
+    # Opción 1-clic desde KDS: reportar nombre falso/albur al dataset anti-troll (sin bloquear el teléfono)
+    if body.estado == EstadoOrden.cancelada and body.reportar_nombre_troll and orden.cliente_nombre:
+        entry = _report_troll_name_in_db(
+            db,
+            nombre=orden.cliente_nombre,
+            telefono_origen=orden.telefono,
+            folio_orden=orden.folio,
+            motivo=body.motivo_cancelacion or f"Nombre falso / albur reportado en KDS ({orden.folio})",
+        )
+        await ws_manager.broadcast(
+            "troll_reportado",
+            ReporteNombreTrollOut.model_validate(entry).model_dump(mode="json"),
+        )
+
+    # Notificar automáticamente por SMS al cliente en cada cambio de estado (si tiene teléfono y no fue reportada como broma)
+    if orden.telefono and prev_estado != body.estado and not body.reportar_nombre_troll:
+        cfg = _get_or_init_config(db)
+        orden.whatsapp_enviado = True
+        background_tasks.add_task(
+            _bg_send_order_status_update,
+            folio=orden.folio,
+            cliente_nombre=orden.cliente_nombre,
+            telefono=orden.telefono,
+            estado=body.estado.value,
+            tipo=orden.tipo.value,
+            restaurante=cfg.nombre_restaurante,
+            motivo=body.motivo_cancelacion,
+        )
+
     db.commit()
     db.refresh(orden)
     out = _serialize_orden(orden)
     await ws_manager.broadcast("orden_actualizada", out.model_dump(mode="json"))
+    if mesa_actualizada:
+        await ws_manager.broadcast("mesa_actualizada", _serialize_mesa(db, mesa_actualizada).model_dump(mode="json"))
     await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
     return out
 
@@ -1319,6 +1635,12 @@ async def ai_create_orden(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ):
+    await _validate_anti_spam_ai_order(
+        db,
+        telefono=body.telefono,
+        cliente_nombre=body.cliente_nombre,
+        items=[i.model_dump() for i in body.items],
+    )
     orden = _build_and_save_order(
         db,
         tipo=body.tipo,
@@ -1523,8 +1845,8 @@ PRODUCT_KEYWORDS = [
 
 def _extract_client_name(prompt: str, default: str = "Cliente Telefónico") -> str:
     patterns = [
-        r"(?:a nombre de|nombre es|soy|para)\s+([A-ZÁÉÍÓÚÑ][a-záéíóúñ]+(?:\s+[A-ZÁÉÍÓÚÑ][a-záéíóúñ]+)?)",
-        r"(?:a nombre de|nombre es|soy)\s+([a-záéíóúñ]+(?:\s+[a-záéíóúñ]+)?)",
+        r"(?:a nombre de|nombre es|soy|para)\s+([A-ZÁÉÍÓÚÑ][a-záéíóúñ]+(?:\s+[A-ZÁÉÍÓÚÑ][a-záéíóúñ]+){0,2})",
+        r"(?:a nombre de|nombre es|soy)\s+([a-záéíóúñ]+(?:\s+[a-záéíóúñ]+){0,2})",
     ]
     blacklist = {"recoger", "llevar", "domicilio", "hoy", "manana", "mañana", "personas", "mesa", "las", "el", "la"}
     for pat in patterns:
@@ -1533,7 +1855,7 @@ def _extract_client_name(prompt: str, default: str = "Cliente Telefónico") -> s
             cand = m.group(1).strip()
             first = _norm(cand.split()[0])
             if first not in blacklist and not first.isdigit():
-                return " ".join(w.capitalize() for w in cand.split()[:2])
+                return " ".join(w.capitalize() for w in cand.split()[:3])
     return default
 
 
@@ -2096,10 +2418,13 @@ async def ai_simular_llamada(
                 "hora": hora_actual,
             }
         )
-        respuesta_ia = (
-            f"Una disculpa {cliente}: {exc.detail} "
-            "¿Deseas sustituirlo por nuestra Arrachera Norteña 300g o los Tacos de Rib-Eye?"
-        )
+        if "agotado" in str(exc.detail).lower():
+            respuesta_ia = (
+                f"Una disculpa {cliente}: {exc.detail} "
+                "¿Deseas sustituirlo por nuestra Arrachera Norteña 300g o los Tacos de Rib-Eye?"
+            )
+        else:
+            respuesta_ia = f"Lo sentimos: {exc.detail}"
         transcripcion.append({"rol": "ia", "texto": respuesta_ia, "hora": hora_actual})
         ll = RegistroLlamada(
             telefono=body.telefono,
