@@ -2334,13 +2334,14 @@ def _download_vapi_audio_to_cache(
     if recording_url and recording_url.strip().startswith(("http://", "https://")):
         candidate_urls.append(recording_url.strip())
 
-    vapi_key = _env_os.getenv("VAPI_API_KEY", "").strip()
+    vapi_key = (_env_os.getenv("VAPI_API_KEY") or _env_os.getenv("VAPI_PRIVATE_API_KEY") or "").strip()
     RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
 
-    with _httpx.Client(follow_redirects=True, timeout=20.0) as client:
+    with _httpx.Client(follow_redirects=True, timeout=25.0) as plain_client:
+        # 1. Intentar descarga directa (por si la URL es pública / storage.vapi.ai / presignada válida)
         for url in candidate_urls:
             try:
-                r = client.get(url)
+                r = plain_client.get(url)
                 if _is_valid_audio_response(r):
                     ct = (r.headers.get("content-type") or "").lower()
                     ext = ".mp3" if ("mpeg" in ct or "mp3" in url.lower()) else (".ogg" if "ogg" in ct else ".wav")
@@ -2350,34 +2351,61 @@ def _download_vapi_audio_to_cache(
             except Exception:
                 pass
 
-        # Fallback autenticado contra API de Vapi si el bucket R2 es privado (hipaa-recordings) o la URL expiró
+        # 2. Fallback oficial de Vapi para buckets privados (hipaa-recordings en R2):
+        #    Pedir 302 a /call/{id}/mono-recording y /stereo-recording SIN reenviar Authorization a R2.
         if vapi_key and vapi_call_id:
-            try:
-                headers = {"Authorization": f"Bearer {vapi_key}"}
-                rc = client.get(f"https://api.vapi.ai/call/{vapi_call_id}", headers=headers)
-                if rc.status_code == 200:
-                    cdata = rc.json()
-                    art = cdata.get("artifact") or {}
-                    fresh_urls = [
-                        art.get("recordingUrl"),
-                        cdata.get("recordingUrl"),
-                        art.get("stereoRecordingUrl"),
-                        cdata.get("stereoRecordingUrl"),
-                        (art.get("recording") or {}).get("mono", {}).get("combinedUrl"),
-                        (art.get("recording") or {}).get("stereoUrl"),
-                    ]
-                    for fu in fresh_urls:
-                        if not fu or not str(fu).startswith(("http://", "https://")):
-                            continue
-                        r2 = client.get(str(fu))
-                        if _is_valid_audio_response(r2):
-                            ct = (r2.headers.get("content-type") or "").lower()
-                            ext = ".mp3" if ("mpeg" in ct or "mp3" in str(fu).lower()) else ".wav"
+            vapi_headers = {"Authorization": f"Bearer {vapi_key}"}
+            with _httpx.Client(follow_redirects=False, timeout=20.0) as auth_client:
+                for endpoint_suffix in ("mono-recording", "stereo-recording", "recording"):
+                    try:
+                        r_redir = auth_client.get(
+                            f"https://api.vapi.ai/call/{vapi_call_id}/{endpoint_suffix}",
+                            headers=vapi_headers,
+                        )
+                        if r_redir.status_code in (301, 302, 303, 307, 308) and r_redir.headers.get("location"):
+                            signed_url = r_redir.headers["location"]
+                            r_audio = plain_client.get(signed_url)
+                            if _is_valid_audio_response(r_audio):
+                                ct = (r_audio.headers.get("content-type") or "").lower()
+                                ext = ".mp3" if ("mpeg" in ct or "mp3" in signed_url.lower()) else ".wav"
+                                out_p = RECORDINGS_DIR / f"call_{llamada_id}{ext}"
+                                out_p.write_bytes(r_audio.content)
+                                return out_p
+                        elif _is_valid_audio_response(r_redir):
+                            ct = (r_redir.headers.get("content-type") or "").lower()
+                            ext = ".mp3" if "mpeg" in ct else ".wav"
                             out_p = RECORDINGS_DIR / f"call_{llamada_id}{ext}"
-                            out_p.write_bytes(r2.content)
+                            out_p.write_bytes(r_redir.content)
                             return out_p
-            except Exception:
-                pass
+                    except Exception:
+                        pass
+
+                # 3. Último respaldo: consultar GET /call/{id} para obtener URL firmada más reciente
+                try:
+                    rc = auth_client.get(f"https://api.vapi.ai/call/{vapi_call_id}", headers=vapi_headers)
+                    if rc.status_code == 200:
+                        cdata = rc.json()
+                        art = cdata.get("artifact") or {}
+                        fresh_urls = [
+                            art.get("recordingUrl"),
+                            cdata.get("recordingUrl"),
+                            art.get("stereoRecordingUrl"),
+                            cdata.get("stereoRecordingUrl"),
+                            (art.get("recording") or {}).get("mono", {}).get("combinedUrl"),
+                            (art.get("recording") or {}).get("stereoUrl"),
+                        ]
+                        for fu in fresh_urls:
+                            if not fu or not str(fu).startswith(("http://", "https://")):
+                                continue
+                            r2 = plain_client.get(str(fu))
+                            if _is_valid_audio_response(r2):
+                                ct = (r2.headers.get("content-type") or "").lower()
+                                ext = ".mp3" if ("mpeg" in ct or "mp3" in str(fu).lower()) else ".wav"
+                                out_p = RECORDINGS_DIR / f"call_{llamada_id}{ext}"
+                                out_p.write_bytes(r2.content)
+                                return out_p
+                except Exception:
+                    pass
 
     return None
 
