@@ -284,6 +284,7 @@ export interface RegistroLlamada {
   resumen_llamada?: string | null;
   sentimiento?: string | null;
   grabacion_url?: string | null;
+  vapi_call_id?: string | null;
   motivo_fin?: string | null;
   created_at: string;
 }

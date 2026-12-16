@@ -7,9 +7,10 @@ backend/.venv/
 **/__pycache__/
 *.py[cod]
 
-# Base de datos SQLite local
+# Base de datos SQLite local y caché de grabaciones
 backend/*.db
 *.db
+backend/recordings/
 
 # Frontend dependencias y builds locales
 frontend/node_modules/

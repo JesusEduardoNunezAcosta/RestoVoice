@@ -281,7 +281,8 @@ class RegistroLlamada(Base):
     escalada_humano: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     resumen_llamada: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     sentimiento: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
-    grabacion_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    grabacion_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    vapi_call_id: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
     motivo_fin: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 

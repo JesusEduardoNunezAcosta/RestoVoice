@@ -220,22 +220,36 @@ import { RegistroLlamada } from '../../models/pos.models';
                   </p>
                 }
 
-                @if (call.grabacion_url) {
-                  <div class="flex flex-wrap items-center gap-2.5 pt-0.5">
-                    <span class="inline-flex items-center gap-1 text-[11px] font-bold text-slate-700">
-                      <lucide-icon [img]="icons.Volume2" class="w-3.5 h-3.5 text-indigo-600"></lucide-icon>
-                      Grabación:
-                    </span>
-                    <audio controls [src]="call.grabacion_url" class="h-8 flex-1 min-w-[200px] max-w-md"></audio>
-                    <a
-                      [href]="call.grabacion_url"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      class="text-[11px] font-bold text-indigo-700 hover:underline inline-flex items-center gap-1"
-                    >
-                      Abrir audio
-                      <lucide-icon [img]="icons.ArrowUpRight" class="w-3 h-3"></lucide-icon>
-                    </a>
+                @if (call.grabacion_url || call.vapi_call_id) {
+                  <div class="space-y-1.5 pt-0.5">
+                    <div class="flex flex-wrap items-center gap-2.5">
+                      <span class="inline-flex items-center gap-1 text-[11px] font-bold text-slate-700">
+                        <lucide-icon [img]="icons.Volume2" class="w-3.5 h-3.5 text-indigo-600"></lucide-icon>
+                        Grabación:
+                      </span>
+                      <audio
+                        controls
+                        preload="none"
+                        [src]="audioProxyUrl(call)"
+                        (error)="onAudioError(call.id)"
+                        (loadedmetadata)="clearAudioError(call.id)"
+                        class="h-8 flex-1 min-w-[200px] max-w-md"
+                      ></audio>
+                      <a
+                        [href]="audioProxyUrl(call)"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="text-[11px] font-bold text-indigo-700 hover:underline inline-flex items-center gap-1"
+                      >
+                        Abrir audio
+                        <lucide-icon [img]="icons.ArrowUpRight" class="w-3 h-3"></lucide-icon>
+                      </a>
+                    </div>
+                    @if (audioErrorCallId() === call.id) {
+                      <div class="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                        El audio privado de Vapi no pudo cargarse todavía. Verifica que <code class="font-mono font-bold">VAPI_API_KEY</code> esté configurada en las variables de entorno de Render para descargarlo automáticamente.
+                      </div>
+                    }
                   </div>
                 }
               </div>
@@ -308,6 +322,21 @@ export class CallsLogComponent {
   };
 
   readonly selectedCallId = signal<number | null>(null);
+  readonly audioErrorCallId = signal<number | null>(null);
+
+  audioProxyUrl(call: RegistroLlamada): string {
+    return `/api/llamadas/${call.id}/audio`;
+  }
+
+  onAudioError(callId: number): void {
+    this.audioErrorCallId.set(callId);
+  }
+
+  clearAudioError(callId: number): void {
+    if (this.audioErrorCallId() === callId) {
+      this.audioErrorCallId.set(null);
+    }
+  }
 
   readonly activeCall = computed<RegistroLlamada | null>(() => {
     const list = this.store.llamadas();

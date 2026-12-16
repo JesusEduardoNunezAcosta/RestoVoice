@@ -47,7 +47,7 @@ import { ActiveView } from '../../models/pos.models';
           @if (showLabels()) {
             <div class="leading-tight truncate">
               <div class="font-bold text-white tracking-tight text-[15px]">RestoVoice</div>
-              <div class="text-[11px] font-medium text-indigo-300/90">AI + POS v2.0</div>
+              <div class="text-[11px] font-medium text-indigo-300/90">AI + POS v2.1</div>
             </div>
           }
         </div>
@@ -113,13 +113,13 @@ import { ActiveView } from '../../models/pos.models';
           <button
             type="button"
             (click)="openToolsSchema()"
-            title="Ver JSON Schema OpenAI / Vapi / Retell (12 Tools)"
+            title="Ver JSON Schema OpenAI / Vapi / Retell (17 Tools)"
             class="w-full min-h-[44px] flex items-center gap-3 px-3 rounded-xl text-xs font-medium text-indigo-300 hover:bg-indigo-500/10 transition-all active:scale-[0.98]"
             [ngClass]="!showLabels() ? 'lg:justify-center' : ''"
           >
             <lucide-icon [img]="icons.Code2" class="w-4 h-4 shrink-0"></lucide-icon>
             @if (showLabels()) {
-              <span class="truncate">API Tools (12)</span>
+              <span class="truncate">API Tools (17)</span>
             }
           </button>
         }

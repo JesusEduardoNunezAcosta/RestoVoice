@@ -2294,6 +2294,117 @@ def list_llamadas(db: Session = Depends(get_db)):
     return db.query(RegistroLlamada).order_by(desc(RegistroLlamada.created_at)).all()
 
 
+RECORDINGS_DIR = _DatasetPath(__file__).resolve().parent / "recordings"
+
+
+def _cached_recording_path(llamada_id: int) -> Optional[_DatasetPath]:
+    for ext in (".wav", ".mp3", ".ogg"):
+        p = RECORDINGS_DIR / f"call_{llamada_id}{ext}"
+        if p.is_file() and p.stat().st_size > 256:
+            return p
+    return None
+
+
+def _is_valid_audio_response(resp: Any) -> bool:
+    if resp.status_code != 200 or not resp.content or len(resp.content) < 256:
+        return False
+    ct = (resp.headers.get("content-type") or "").lower()
+    if any(bad in ct for bad in ("xml", "html", "json", "text/plain")):
+        return False
+    head = resp.content[:32].lstrip()
+    if head.startswith(b"<?xml") or head.startswith(b"<Error") or head.startswith(b"<html"):
+        return False
+    return True
+
+
+def _download_vapi_audio_to_cache(
+    llamada_id: int,
+    recording_url: Optional[str],
+    vapi_call_id: Optional[str] = None,
+) -> Optional[_DatasetPath]:
+    """Descarga y cachea localmente el audio de la llamada de Vapi (evita expiración y errores R2/CORS)."""
+    existing = _cached_recording_path(llamada_id)
+    if existing:
+        return existing
+
+    import httpx as _httpx
+    import os as _env_os
+
+    candidate_urls: list[str] = []
+    if recording_url and recording_url.strip().startswith(("http://", "https://")):
+        candidate_urls.append(recording_url.strip())
+
+    vapi_key = _env_os.getenv("VAPI_API_KEY", "").strip()
+    RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
+
+    with _httpx.Client(follow_redirects=True, timeout=20.0) as client:
+        for url in candidate_urls:
+            try:
+                r = client.get(url)
+                if _is_valid_audio_response(r):
+                    ct = (r.headers.get("content-type") or "").lower()
+                    ext = ".mp3" if ("mpeg" in ct or "mp3" in url.lower()) else (".ogg" if "ogg" in ct else ".wav")
+                    out_p = RECORDINGS_DIR / f"call_{llamada_id}{ext}"
+                    out_p.write_bytes(r.content)
+                    return out_p
+            except Exception:
+                pass
+
+        # Fallback autenticado contra API de Vapi si el bucket R2 es privado (hipaa-recordings) o la URL expiró
+        if vapi_key and vapi_call_id:
+            try:
+                headers = {"Authorization": f"Bearer {vapi_key}"}
+                rc = client.get(f"https://api.vapi.ai/call/{vapi_call_id}", headers=headers)
+                if rc.status_code == 200:
+                    cdata = rc.json()
+                    art = cdata.get("artifact") or {}
+                    fresh_urls = [
+                        art.get("recordingUrl"),
+                        cdata.get("recordingUrl"),
+                        art.get("stereoRecordingUrl"),
+                        cdata.get("stereoRecordingUrl"),
+                        (art.get("recording") or {}).get("mono", {}).get("combinedUrl"),
+                        (art.get("recording") or {}).get("stereoUrl"),
+                    ]
+                    for fu in fresh_urls:
+                        if not fu or not str(fu).startswith(("http://", "https://")):
+                            continue
+                        r2 = client.get(str(fu))
+                        if _is_valid_audio_response(r2):
+                            ct = (r2.headers.get("content-type") or "").lower()
+                            ext = ".mp3" if ("mpeg" in ct or "mp3" in str(fu).lower()) else ".wav"
+                            out_p = RECORDINGS_DIR / f"call_{llamada_id}{ext}"
+                            out_p.write_bytes(r2.content)
+                            return out_p
+            except Exception:
+                pass
+
+    return None
+
+
+@app.get("/api/llamadas/{llamada_id}/audio")
+def get_llamada_audio(llamada_id: int, db: Session = Depends(get_db)):
+    """Proxy y caché local para reproducir grabaciones de Vapi.ai directo en el reproductor del POS."""
+    ll = db.query(RegistroLlamada).filter(RegistroLlamada.id == llamada_id).first()
+    if not ll:
+        raise HTTPException(status_code=404, detail="Llamada no encontrada.")
+    if not ll.grabacion_url and not ll.vapi_call_id:
+        raise HTTPException(status_code=404, detail="Esta llamada no tiene grabación de audio asociada.")
+
+    cached = _download_vapi_audio_to_cache(ll.id, ll.grabacion_url, ll.vapi_call_id)
+    if not cached:
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "No se pudo descargar el audio desde Vapi/R2 (URL privada o expirada). "
+                "Agrega la variable VAPI_API_KEY en Render para habilitar la descarga autenticada automática."
+            ),
+        )
+
+    mime = "audio/mpeg" if cached.suffix == ".mp3" else ("audio/ogg" if cached.suffix == ".ogg" else "audio/wav")
+    return _FileResponse(cached, media_type=mime, filename=f"llamada_{ll.id}{cached.suffix}")
+
+
 # ---------------------------------------------------------------------------
 # AI VOICE / FUNCTION CALLING TOOLS ENDPOINTS (12 Tools — OpenAI / Vapi / Retell)
 # ---------------------------------------------------------------------------
@@ -5048,6 +5159,37 @@ def _build_vapi_spoken_enrichment(tool_name: str, data: Any, db: Session, cfg: C
     return out
 
 
+def _clean_vapi_phone(raw_phone: Any, fallback_phone: str) -> str:
+    """Evita valores basura como 'undefined', 'null' o vacíos que a veces envía el LLM en tool-calls."""
+    s = str(raw_phone or "").strip()
+    if not s or s.lower() in {"undefined", "null", "none", "n/a", "unknown", "desconocido"}:
+        return fallback_phone
+    if len(_digits(s)) < 7:
+        return fallback_phone
+    return s
+
+
+def _pick_best_recording_url(message: dict[str, Any], artifact: dict[str, Any]) -> Optional[str]:
+    rec_obj = artifact.get("recording") or {}
+    mono_obj = rec_obj.get("mono") if isinstance(rec_obj, dict) else {}
+    candidates = [
+        artifact.get("recordingUrl"),
+        message.get("recordingUrl"),
+        mono_obj.get("combinedUrl") if isinstance(mono_obj, dict) else None,
+        artifact.get("stereoRecordingUrl"),
+        message.get("stereoRecordingUrl"),
+        rec_obj.get("stereoUrl") if isinstance(rec_obj, dict) else None,
+    ]
+    valid = [str(u).strip() for u in candidates if u and str(u).strip().startswith(("http://", "https://"))]
+    if not valid:
+        return None
+    # Preferir storage.vapi.ai o URLs presignadas con firma AWS/R2 completa
+    for u in valid:
+        if "storage.vapi.ai" in u or "X-Amz-Signature=" in u:
+            return u
+    return valid[0]
+
+
 @app.post("/api/ai/vapi-webhook")
 async def vapi_unified_webhook(
     payload: dict[str, Any],
@@ -5059,11 +5201,17 @@ async def vapi_unified_webhook(
 
     message = payload.get("message", payload)
     msg_type = str(message.get("type") or "").lower()
-    caller_phone = (
+    raw_caller = (
         message.get("call", {}).get("customer", {}).get("number")
         or payload.get("call", {}).get("customer", {}).get("number")
-        or "+52 55 0000 0000"
+        or ""
     )
+    caller_phone = _clean_vapi_phone(raw_caller, "+52 55 0000 0000")
+    vapi_call_id = str(
+        message.get("call", {}).get("id")
+        or payload.get("call", {}).get("id")
+        or ""
+    ).strip() or None
     artifact = message.get("artifact") or {}
     live_transcript, live_tools = _convert_vapi_messages(artifact.get("messages") or [])
     cfg = _get_or_init_config(db)
@@ -5125,14 +5273,7 @@ async def vapi_unified_webhook(
         elif raw_sent:
             sentimiento_norm = "neutral"
 
-        recording_url = (
-            artifact.get("recordingUrl")
-            or artifact.get("stereoRecordingUrl")
-            or message.get("recordingUrl")
-            or message.get("stereoRecordingUrl")
-            or (artifact.get("recording") or {}).get("mono", {}).get("combinedUrl")
-            or None
-        )
+        recording_url = _pick_best_recording_url(message, artifact)
         ended_reason = str(message.get("endedReason") or "").strip() or None
 
         # Buscar si ya se creó un RegistroLlamada en los últimos 10 min durante esta misma llamada
@@ -5146,19 +5287,24 @@ async def vapi_unified_webhook(
         caller_digits = _digits(caller_phone)
         existing_call: Optional[RegistroLlamada] = None
         for rc in recent_calls:
+            if vapi_call_id and rc.vapi_call_id and rc.vapi_call_id == vapi_call_id:
+                existing_call = rc
+                break
             rc_digits = _digits(rc.telefono)
             if caller_digits and rc_digits and (
                 rc_digits == caller_digits or rc_digits.endswith(caller_digits[-10:]) or caller_digits.endswith(rc_digits[-10:])
             ):
                 existing_call = rc
                 break
-            # Si la orden se creó con teléfono dictado distinto al caller ID, empatar por la llamada más reciente con transcripción vacía
+            # Si la orden se creó con teléfono dictado distinto al caller ID o sin transcripción aún, empatar
             rc_created = rc.created_at.replace(tzinfo=timezone.utc) if rc.created_at.tzinfo is None else rc.created_at
-            if not rc.transcripcion and rc_created >= datetime.now(timezone.utc) - timedelta(minutes=5):
+            if (not rc.transcripcion or not rc_digits) and rc_created >= datetime.now(timezone.utc) - timedelta(minutes=5):
                 existing_call = rc
                 break
 
         if existing_call:
+            if not _digits(existing_call.telefono):
+                existing_call.telefono = str(caller_phone)
             existing_call.duracion_segundos = dur
             if live_transcript:
                 existing_call.transcripcion = live_transcript
@@ -5170,6 +5316,8 @@ async def vapi_unified_webhook(
                 existing_call.sentimiento = sentimiento_norm
             if recording_url:
                 existing_call.grabacion_url = str(recording_url)
+            if vapi_call_id:
+                existing_call.vapi_call_id = vapi_call_id
             if ended_reason:
                 existing_call.motivo_fin = ended_reason
             db.commit()
@@ -5187,6 +5335,7 @@ async def vapi_unified_webhook(
                 resumen_llamada=resumen_auto,
                 sentimiento=sentimiento_norm,
                 grabacion_url=str(recording_url) if recording_url else None,
+                vapi_call_id=vapi_call_id,
                 motivo_fin=ended_reason,
                 transcripcion=live_transcript,
             )
@@ -5194,6 +5343,9 @@ async def vapi_unified_webhook(
             db.commit()
             db.refresh(ll)
             ll_out = RegistroLlamadaOut.model_validate(ll)
+
+        if ll_out.grabacion_url or ll_out.vapi_call_id:
+            background_tasks.add_task(_download_vapi_audio_to_cache, ll_out.id, ll_out.grabacion_url, ll_out.vapi_call_id)
 
         await ws_manager.broadcast("nueva_llamada", ll_out.model_dump(mode="json"))
         await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
@@ -5236,7 +5388,7 @@ async def vapi_unified_webhook(
                     db=db,
                 )
             elif name == "consultar_historial_cliente":
-                res_data = ai_get_cliente_historial(str(args.get("telefono") or caller_phone), db)
+                res_data = ai_get_cliente_historial(_clean_vapi_phone(args.get("telefono"), caller_phone), db)
             elif name == "consultar_tiempo_espera":
                 res_data = ai_get_tiempo_espera(tipo=str(args.get("tipo") or "recoger"), db=db)
             elif name == "validar_cupon":
@@ -5267,7 +5419,7 @@ async def vapi_unified_webhook(
             elif name == "crear_reservacion":
                 req = ReservacionAIRequest(
                     cliente_nombre=str(args.get("cliente_nombre") or "Cliente Telefónico"),
-                    telefono=str(args.get("telefono") or caller_phone),
+                    telefono=_clean_vapi_phone(args.get("telefono"), caller_phone),
                     fecha_hora=datetime.fromisoformat(
                         str(args.get("fecha_hora") or (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()).replace("Z", "+00:00")
                     ),
@@ -5278,7 +5430,7 @@ async def vapi_unified_webhook(
                 )
                 res_data = (await ai_create_reservacion(req, background_tasks, db)).model_dump(mode="json")
             elif name == "consultar_reservacion":
-                res_data = ai_get_reservaciones_por_telefono(str(args.get("telefono") or caller_phone), db)
+                res_data = ai_get_reservaciones_por_telefono(_clean_vapi_phone(args.get("telefono"), caller_phone), db)
             elif name == "reagendar_reservacion":
                 req_reag = ReagendarReservacionAIRequest(
                     fecha_hora=datetime.fromisoformat(
@@ -5298,7 +5450,7 @@ async def vapi_unified_webhook(
                 req_ord = OrdenAIRequest(
                     tipo=TipoOrden(str(args.get("tipo") or "recoger")),
                     cliente_nombre=str(args.get("cliente_nombre") or "Cliente Telefónico"),
-                    telefono=str(args.get("telefono") or caller_phone),
+                    telefono=_clean_vapi_phone(args.get("telefono"), caller_phone),
                     direccion_entrega=args.get("direccion_entrega"),
                     metodo_pago=mp_enum,
                     codigo_cupon=args.get("codigo_cupon"),
@@ -5320,16 +5472,19 @@ async def vapi_unified_webhook(
                 res_data = (await ai_modificar_orden(str(args.get("folio") or ""), req_mod, background_tasks, db)).model_dump(mode="json")
             elif name == "cancelar_orden":
                 req_can = CancelarOrdenAIRequest(
-                    telefono=str(args.get("telefono") or caller_phone),
+                    telefono=_clean_vapi_phone(args.get("telefono"), caller_phone),
                     cliente_nombre=args.get("cliente_nombre"),
                     motivo=str(args.get("motivo") or "Cancelada por el cliente vía telefónica"),
                 )
                 res_data = (await ai_cancelar_orden(str(args.get("folio") or ""), req_can, background_tasks, db)).model_dump(mode="json")
             elif name == "consultar_estado_orden":
-                res_data = ai_get_orden_status(str(args.get("folio_o_telefono") or caller_phone), db)
+                ref_q = str(args.get("folio_o_telefono") or "").strip()
+                if not ref_q or ref_q.lower() in {"undefined", "null", "none"}:
+                    ref_q = caller_phone
+                res_data = ai_get_orden_status(ref_q, db)
             elif name == "transferir_humano":
                 req_tr = TransferirHumanoRequest(
-                    telefono=str(args.get("telefono") or caller_phone),
+                    telefono=_clean_vapi_phone(args.get("telefono"), caller_phone),
                     motivo=str(args.get("motivo") or "Solicitud del cliente"),
                     cliente_nombre=args.get("cliente_nombre"),
                     resumen_conversacion=args.get("resumen_conversacion"),

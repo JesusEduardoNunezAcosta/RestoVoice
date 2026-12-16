@@ -86,7 +86,8 @@ def _apply_safe_migrations() -> None:
         "registros_llamada": [
             ("resumen_llamada", "TEXT NULL"),
             ("sentimiento", "VARCHAR(30) NULL"),
-            ("grabacion_url", "VARCHAR(500) NULL"),
+            ("grabacion_url", "TEXT NULL"),
+            ("vapi_call_id", "VARCHAR(80) NULL"),
             ("motivo_fin", "VARCHAR(80) NULL"),
         ],
     }

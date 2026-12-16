@@ -499,6 +499,7 @@ class RegistroLlamadaOut(BaseModel):
     resumen_llamada: Optional[str] = None
     sentimiento: Optional[str] = None
     grabacion_url: Optional[str] = None
+    vapi_call_id: Optional[str] = None
     motivo_fin: Optional[str] = None
     created_at: datetime
 
