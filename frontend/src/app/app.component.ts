@@ -61,9 +61,8 @@ import { AnalyticsCashCloseComponent } from './components/analytics-cash-close/a
 
         <!-- Main Shell -->
         <div
-          class="transition-all duration-200 min-h-screen flex flex-col"
-          [class.pl-[240px]]="store.sidebarExpanded()"
-          [class.pl-[72px]]="!store.sidebarExpanded()"
+          class="transition-all duration-200 min-h-screen flex flex-col w-full min-w-0"
+          [ngClass]="store.sidebarExpanded() ? 'lg:pl-[240px]' : 'lg:pl-[72px]'"
         >
           <app-topbar></app-topbar>
 
@@ -192,7 +191,7 @@ import { AnalyticsCashCloseComponent } from './components/analytics-cash-close/a
         }
 
         <!-- Floating Real-Time Toast Notifications -->
-        <div class="fixed bottom-5 right-5 z-50 flex flex-col gap-2.5 w-full max-w-sm pointer-events-none no-print">
+        <div class="fixed bottom-4 right-3 left-3 sm:left-auto sm:bottom-5 sm:right-5 z-50 flex flex-col gap-2.5 sm:w-full sm:max-w-sm pointer-events-none no-print">
           @for (toast of store.toasts(); track toast.id) {
             <div
               class="pointer-events-auto rounded-2xl p-4 shadow-elevated border flex items-start gap-3 animate-fade-in-up cursor-pointer"

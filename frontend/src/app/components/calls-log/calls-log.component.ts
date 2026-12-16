@@ -34,22 +34,22 @@ import { RegistroLlamada } from '../../models/pos.models';
           </p>
         </div>
 
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
           <button
             type="button"
             (click)="store.toolsModalOpen.set(true)"
-            class="min-h-[44px] px-4 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-2 active:scale-[0.98]"
+            class="min-h-[42px] px-3.5 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-2 active:scale-[0.98]"
           >
-            <lucide-icon [img]="icons.Code2" class="w-4 h-4 text-indigo-600"></lucide-icon>
-            Ver Function Calling Schema
+            <lucide-icon [img]="icons.Code2" class="w-4 h-4 text-indigo-600 shrink-0"></lucide-icon>
+            <span>Function Calling Schema</span>
           </button>
           <button
             type="button"
             (click)="store.simulatorOpen.set(true)"
-            class="min-h-[44px] px-4 rounded-xl ai-badge-gradient text-white text-xs font-semibold flex items-center gap-2 active:scale-[0.98]"
+            class="min-h-[42px] px-3.5 rounded-xl ai-badge-gradient text-white text-xs font-semibold flex items-center gap-2 active:scale-[0.98]"
           >
-            <lucide-icon [img]="icons.PhoneIncoming" class="w-4 h-4"></lucide-icon>
-            Nueva Simulación
+            <lucide-icon [img]="icons.PhoneIncoming" class="w-4 h-4 shrink-0"></lucide-icon>
+            <span>Nueva Simulación</span>
           </button>
         </div>
       </div>

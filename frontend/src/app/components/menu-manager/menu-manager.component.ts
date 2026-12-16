@@ -264,12 +264,12 @@ import { ModificadorItem, Producto } from '../../models/pos.models';
                 }
               </div>
 
-              <div class="flex items-center gap-2">
+              <div class="flex flex-wrap items-center gap-2">
                 <input
                   type="text"
                   [(ngModel)]="newModNombre"
                   placeholder="Ej. Extra queso, Término medio, Sin cebolla"
-                  class="flex-1 h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs"
+                  class="flex-1 min-w-[170px] h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs"
                 />
                 <input
                   type="number"

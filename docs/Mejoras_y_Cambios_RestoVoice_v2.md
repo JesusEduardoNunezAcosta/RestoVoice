@@ -141,7 +141,7 @@ Adicionalmente, se mantuvo intacta la regla estricta del escudo anti-troll/albur
   * `components/edit-order-modal/edit-order-modal.component.ts` — Modificación de platillos, notas y cantidades para Mesero/Cajero/Admin sin cancelar la orden.
   * `components/menu-manager/menu-manager.component.ts` — CRUD completo de menú, extras y stock por porciones.
   * `components/analytics-cash-close/analytics-cash-close.component.ts` — Gráficas, Corte de Caja (PDF/CSV) y auditoría.
-* **Componentes existentes actualizados:** `app.component.ts`, `sidebar.component.ts`, `topbar.component.ts`, `pos-terminal.component.ts`, `kds-board.component.ts`, `tables-reservations.component.ts`, `restaurant-settings.component.ts`, `ai-simulator-drawer.component.ts`, `pos-store.service.ts`, `pos.models.ts` y `styles.css` (`@media print`).
+* **Componentes existentes actualizados:** `app.component.ts`, `sidebar.component.ts` (convertido en drawer deslizable en móvil/tablet `<1024px`), `topbar.component.ts` (botón hamburguesa y adaptación progresiva), `pos-terminal.component.ts` (selector móvil Catálogo/Ticket + barra flotante inferior + botones con `flex-wrap`), `kds-board.component.ts`, `tables-reservations.component.ts`, `calls-log.component.ts`, `restaurant-settings.component.ts`, `ai-simulator-drawer.component.ts`, `pos-store.service.ts`, `pos.models.ts` y `styles.css` (`@media print` y `overflow-x: hidden`).
 
 ---
 

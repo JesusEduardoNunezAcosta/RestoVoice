@@ -173,7 +173,7 @@ interface EditableLine {
           </div>
 
           <!-- Footer -->
-          <div class="p-4 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
+          <div class="p-4 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
             <div class="text-xs text-slate-500">
               Al guardar se sincroniza automáticamente con Cocina (KDS), Stock y Tracking en vivo.
             </div>

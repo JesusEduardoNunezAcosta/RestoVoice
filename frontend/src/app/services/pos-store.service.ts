@@ -67,6 +67,7 @@ export class PosStoreService {
   // Navegación y UI global
   readonly activeView = signal<ActiveView>('pos');
   readonly sidebarExpanded = signal<boolean>(true);
+  readonly mobileMenuOpen = signal<boolean>(false);
   readonly simulatorOpen = signal<boolean>(false);
   readonly toolsModalOpen = signal<boolean>(false);
   readonly soundEnabled = signal<boolean>(true);

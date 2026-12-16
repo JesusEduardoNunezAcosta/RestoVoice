@@ -69,7 +69,7 @@ import { PosStoreService } from '../../services/pos-store.service';
         <!-- Printable Summary Wrapper -->
         <div class="space-y-6 print-area">
           <!-- KPI Row -->
-          <div class="grid grid-cols-2 lg:grid-cols-5 gap-3.5">
+          <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3.5">
             <div class="pos-card rounded-2xl p-4">
               <div class="text-[11px] font-bold uppercase tracking-wider text-slate-400">Ventas Totales</div>
               <div class="tabular-nums text-2xl font-extrabold text-slate-950 mt-1">
@@ -134,20 +134,22 @@ import { PosStoreService } from '../../services/pos-store.service';
                   Sin ventas registradas en este turno.
                 </div>
               } @else {
-                <div class="h-52 flex items-end gap-3 pt-6 pb-1 px-2 border-b border-slate-100">
-                  @for (h of an.ventas_por_hora; track h.hora) {
-                    <div class="flex-1 flex flex-col items-center gap-1.5 h-full justify-end min-w-[42px]">
-                      <div class="tabular-nums text-[10px] font-bold text-slate-700">
-                        \${{ h.ventas.toFixed(0) }}
+                <div class="overflow-x-auto pb-2">
+                  <div class="h-52 flex items-end gap-3 pt-6 pb-1 px-2 border-b border-slate-100 min-w-[320px]">
+                    @for (h of an.ventas_por_hora; track h.hora) {
+                      <div class="flex-1 flex flex-col items-center gap-1.5 h-full justify-end min-w-[44px]">
+                        <div class="tabular-nums text-[10px] font-bold text-slate-700 whitespace-nowrap">
+                          \${{ h.ventas.toFixed(0) }}
+                        </div>
+                        <div
+                          class="w-full max-w-[44px] rounded-t-xl ai-badge-gradient transition-all duration-300 shadow-sm"
+                          [style.height.%]="barHeight(h.ventas)"
+                          [title]="h.hora + ': $' + h.ventas.toFixed(2) + ' (' + h.ordenes + ' órdenes)'"
+                        ></div>
+                        <div class="tabular-nums text-[11px] font-semibold text-slate-500">{{ h.hora }}</div>
                       </div>
-                      <div
-                        class="w-full max-w-[44px] rounded-t-xl ai-badge-gradient transition-all duration-300 shadow-sm"
-                        [style.height.%]="barHeight(h.ventas)"
-                        [title]="h.hora + ': $' + h.ventas.toFixed(2) + ' (' + h.ordenes + ' órdenes)'"
-                      ></div>
-                      <div class="tabular-nums text-[11px] font-semibold text-slate-500">{{ h.hora }}</div>
-                    </div>
-                  }
+                    }
+                  </div>
                 </div>
               }
             </div>

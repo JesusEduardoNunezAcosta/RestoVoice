@@ -171,18 +171,18 @@ import { RolEmpleado, TipoDescuento, UpsellSugerencia } from '../../models/pos.m
               }
             </div>
 
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
               <input
                 type="text"
                 [(ngModel)]="newPaymentMethod"
                 (keyup.enter)="addPaymentMethod()"
                 placeholder="Agregar método de pago (ej. Apple Pay, CoDi)..."
-                class="flex-1 h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                class="flex-1 min-w-[180px] h-10 px-3 rounded-xl border border-slate-200 text-sm"
               />
               <button
                 type="button"
                 (click)="addPaymentMethod()"
-                class="min-h-[40px] px-3.5 rounded-xl bg-slate-900 text-white text-xs font-semibold flex items-center gap-1"
+                class="min-h-[40px] px-3.5 rounded-xl bg-slate-900 text-white text-xs font-semibold flex items-center gap-1 shrink-0"
               >
                 <lucide-icon [img]="icons.Plus" class="w-3.5 h-3.5"></lucide-icon>
                 Agregar
@@ -239,8 +239,8 @@ import { RolEmpleado, TipoDescuento, UpsellSugerencia } from '../../models/pos.m
                 <input type="text" [(ngModel)]="newUpsellTitulo" placeholder="Título (ej. Combo Postre)" class="sm:col-span-2 h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs" />
                 <input type="number" min="0" [(ngModel)]="newUpsellPrecio" placeholder="Precio MXN" class="h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs tabular-nums" />
               </div>
-              <div class="flex items-center gap-2">
-                <input type="text" [(ngModel)]="newUpsellMensaje" placeholder="Frase que dirá la IA antes de cerrar la orden..." class="flex-1 h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs" />
+              <div class="flex flex-wrap items-center gap-2">
+                <input type="text" [(ngModel)]="newUpsellMensaje" placeholder="Frase que dirá la IA antes de cerrar la orden..." class="flex-1 min-w-[180px] h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs" />
                 <button type="button" (click)="addUpsell()" class="h-9 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shrink-0">
                   + Agregar
                 </button>
@@ -287,7 +287,7 @@ import { RolEmpleado, TipoDescuento, UpsellSugerencia } from '../../models/pos.m
               }
             </div>
 
-            <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 grid grid-cols-2 sm:grid-cols-5 gap-2">
+            <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
               <input type="text" [(ngModel)]="newCupCodigo" placeholder="CÓDIGO" class="h-9 px-2.5 rounded-lg border border-slate-200 bg-white text-xs font-mono uppercase" />
               <select [(ngModel)]="newCupTipo" class="h-9 px-2 rounded-lg border border-slate-200 bg-white text-xs">
                 <option value="porcentaje">% Porcentaje</option>
@@ -310,8 +310,8 @@ import { RolEmpleado, TipoDescuento, UpsellSugerencia } from '../../models/pos.m
 
             <div class="space-y-2">
               @for (e of store.empleados(); track e.id) {
-                <div class="px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white flex items-center justify-between gap-2 text-xs">
-                  <div class="flex items-center gap-2">
+                <div class="px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div class="flex flex-wrap items-center gap-2">
                     <span class="px-2 py-0.5 rounded bg-slate-900 text-white text-[10px] font-bold uppercase">{{ e.rol }}</span>
                     <span class="font-bold text-slate-900">{{ e.nombre }}</span>
                     <span class="font-mono text-[11px] text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded">PIN: {{ e.pin }}</span>
@@ -433,13 +433,13 @@ import { RolEmpleado, TipoDescuento, UpsellSugerencia } from '../../models/pos.m
                 </div>
 
                 <!-- Reportar nuevo nombre falso / albur -->
-                <div class="flex items-center gap-2">
+                <div class="flex flex-wrap items-center gap-2">
                   <input
                     type="text"
                     [(ngModel)]="newTrollName"
                     (keyup.enter)="reportNewTroll()"
                     placeholder="Reportar nombre falso o albur (ej. Rosa Melcacho)..."
-                    class="flex-1 h-10 px-3 rounded-xl border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-amber-400/30"
+                    class="flex-1 min-w-[180px] h-10 px-3 rounded-xl border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-amber-400/30"
                   />
                   <button
                     type="button"

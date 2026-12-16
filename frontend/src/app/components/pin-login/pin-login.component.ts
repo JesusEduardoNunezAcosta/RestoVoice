@@ -18,7 +18,7 @@ import { PosStoreService } from '../../services/pos-store.service';
   template: `
     @if (store.pinLockOpen()) {
       <div class="fixed inset-0 z-50 bg-[#0F172A]/95 backdrop-blur-md flex items-center justify-center p-4">
-        <div class="w-full max-w-md bg-white rounded-3xl shadow-2xl border border-slate-200 overflow-hidden animate-fade-in-up">
+        <div class="w-full max-w-md max-h-[94vh] overflow-y-auto bg-white rounded-3xl shadow-2xl border border-slate-200 animate-fade-in-up">
           <!-- Brand Banner -->
           <div class="px-6 py-5 bg-slate-950 text-white flex items-center justify-between">
             <div class="flex items-center gap-3">
@@ -98,7 +98,7 @@ import { PosStoreService } from '../../services/pos-store.service';
                 <lucide-icon [img]="icons.ShieldCheck" class="w-3.5 h-3.5 text-indigo-500"></lucide-icon>
                 Acceso rápido por rol (Demo)
               </div>
-              <div class="grid grid-cols-2 gap-2">
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 @for (preset of quickRoles; track preset.pin) {
                   <button
                     type="button"

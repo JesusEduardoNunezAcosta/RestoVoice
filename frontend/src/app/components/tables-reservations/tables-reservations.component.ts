@@ -57,12 +57,12 @@ import { Mesa, MetodoPago, Orden, Reservacion } from '../../models/pos.models';
             </div>
 
             <!-- Zone Filter -->
-            <div class="flex items-center gap-1 bg-white p-1 rounded-xl border border-slate-200 self-start">
+            <div class="flex items-center gap-1 bg-white p-1 rounded-xl border border-slate-200 max-w-full overflow-x-auto self-start">
               @for (z of ['Todas', 'Salón', 'Terraza']; track z) {
                 <button
                   type="button"
                   (click)="selectedZone.set(z)"
-                  class="min-h-[38px] px-3.5 rounded-lg text-xs font-semibold transition-all"
+                  class="min-h-[38px] px-3.5 rounded-lg text-xs font-semibold transition-all whitespace-nowrap shrink-0"
                   [class.bg-[#18181B]]="selectedZone() === z"
                   [class.text-white]="selectedZone() === z"
                   [class.text-slate-600]="selectedZone() !== z"
@@ -137,7 +137,7 @@ import { Mesa, MetodoPago, Orden, Reservacion } from '../../models/pos.models';
 
         <!-- RIGHT (30%): TODAY'S RESERVATION AGENDA -->
         <aside class="w-full xl:w-[30%] pos-card rounded-2xl overflow-hidden">
-          <div class="p-4 border-b border-slate-200 flex items-center justify-between bg-slate-50/70">
+          <div class="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70">
             <div>
               <h2 class="text-base font-bold text-slate-900 flex items-center gap-2">
                 <lucide-icon [img]="icons.CalendarClock" class="w-4 h-4 text-slate-700"></lucide-icon>
@@ -184,7 +184,7 @@ import { Mesa, MetodoPago, Orden, Reservacion } from '../../models/pos.models';
                 >
                   <div class="flex items-start justify-between gap-2">
                     <div>
-                      <div class="flex items-center gap-2">
+                      <div class="flex flex-wrap items-center gap-1.5">
                         <span class="tabular-nums text-sm font-extrabold text-slate-900">
                           {{ res.fecha_hora | date : 'HH:mm' }}
                         </span>
@@ -330,7 +330,7 @@ import { Mesa, MetodoPago, Orden, Reservacion } from '../../models/pos.models';
                     }
                   </div>
 
-                  <div class="grid grid-cols-3 gap-1.5">
+                  <div class="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
                     @for (mp of ['efectivo', 'tarjeta', 'transferencia']; track mp) {
                       <button
                         type="button"
@@ -363,7 +363,7 @@ import { Mesa, MetodoPago, Orden, Reservacion } from '../../models/pos.models';
                     </div>
                   </div>
 
-                  <div class="grid grid-cols-3 gap-1.5">
+                  <div class="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
                     @if (store.currentPermisos().puede_modificar_orden) {
                       <button
                         type="button"

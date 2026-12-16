@@ -42,12 +42,12 @@ import { EstadoOrden, Orden } from '../../models/pos.models';
           </p>
         </div>
 
-        <div class="flex items-center gap-1.5 bg-white p-1 rounded-xl border border-slate-200 self-start">
+        <div class="flex items-center gap-1.5 bg-white p-1 rounded-xl border border-slate-200 max-w-full overflow-x-auto self-start">
           @for (tab of tabs; track tab.id) {
             <button
               type="button"
               (click)="filterEstado.set(tab.id)"
-              class="min-h-[40px] px-3.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all"
+              class="min-h-[40px] px-3 sm:px-3.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0"
               [class.bg-[#18181B]]="filterEstado() === tab.id"
               [class.text-white]="filterEstado() === tab.id"
               [class.text-slate-600]="filterEstado() !== tab.id"
@@ -88,7 +88,7 @@ import { EstadoOrden, Orden } from '../../models/pos.models';
             >
               <!-- Card Top Header -->
               <div>
-                <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2 bg-slate-50/70">
+                <div class="px-4 py-3 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70">
                   <div class="flex items-center gap-2 min-w-0">
                     <span class="tabular-nums text-lg font-extrabold text-slate-950 tracking-tight">
                       #{{ orden.folio.replace('ORD-', '') }}
@@ -96,7 +96,7 @@ import { EstadoOrden, Orden } from '../../models/pos.models';
                     <span class="text-xs font-medium text-slate-400">{{ orden.folio }}</span>
                   </div>
 
-                  <div class="flex items-center gap-1.5">
+                  <div class="flex flex-wrap items-center gap-1.5">
                     @if (store.currentPermisos().puede_modificar_orden) {
                       <button
                         type="button"
@@ -233,7 +233,7 @@ import { EstadoOrden, Orden } from '../../models/pos.models';
               </div>
 
               <!-- Role-Strict Workflow Action Footer -->
-              <div class="p-3.5 bg-slate-50 border-t border-slate-100 flex items-center gap-2">
+              <div class="p-3.5 bg-slate-50 border-t border-slate-100 flex flex-wrap items-center gap-2">
                 @if (orden.estado === 'pendiente') {
                   @if (store.currentPermisos().puede_iniciar_preparacion) {
                     <button
