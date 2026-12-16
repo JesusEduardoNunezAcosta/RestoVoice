@@ -93,6 +93,10 @@ class ConfiguracionRestaurante(Base):
     public_base_url: Mapped[str] = mapped_column(
         String(255), nullable=False, default="https://restovoice-ai-pos.onrender.com"
     )
+    zona_horaria: Mapped[str] = mapped_column(String(60), nullable=False, default="America/Hermosillo")
+    aceptar_pedidos_fuera_horario: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    costo_envio_domicilio: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
+    envio_gratis_desde: Mapped[Optional[Decimal]] = mapped_column(Numeric(10, 2), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
 
 
@@ -214,8 +218,12 @@ class Orden(Base):
     descuento: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
     codigo_cupon: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
     impuestos: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
+    costo_envio: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
     propina: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
     total: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
+    pago_con_efectivo: Mapped[Optional[Decimal]] = mapped_column(Numeric(10, 2), nullable=True)
+    cambio_efectivo: Mapped[Optional[Decimal]] = mapped_column(Numeric(10, 2), nullable=True)
+    notas_generales: Mapped[Optional[str]] = mapped_column(String(280), nullable=True)
     iva_incluido: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     estado: Mapped[EstadoOrden] = mapped_column(
         SAEnum(EstadoOrden, native_enum=False),
@@ -271,6 +279,10 @@ class RegistroLlamada(Base):
     referencia_id: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
     whatsapp_enviado: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     escalada_humano: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    resumen_llamada: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    sentimiento: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    grabacion_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    motivo_fin: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 

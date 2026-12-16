@@ -31,6 +31,10 @@ export interface ConfiguracionRestaurante {
   servicios_disponibles: Record<string, boolean>;
   sugerencias_upsell: UpsellSugerencia[];
   public_base_url: string;
+  zona_horaria: string;
+  aceptar_pedidos_fuera_horario: boolean;
+  costo_envio_domicilio: number;
+  envio_gratis_desde?: number | null;
   updated_at: string;
 }
 
@@ -188,8 +192,12 @@ export interface Orden {
   descuento: number;
   codigo_cupon?: string | null;
   impuestos: number;
+  costo_envio?: number;
   propina: number;
   total: number;
+  pago_con_efectivo?: number | null;
+  cambio_efectivo?: number | null;
+  notas_generales?: string | null;
   iva_incluido: boolean;
   estado: EstadoOrden;
   pagada: boolean;
@@ -273,6 +281,10 @@ export interface RegistroLlamada {
   referencia_id?: string | null;
   whatsapp_enviado: boolean;
   escalada_humano: boolean;
+  resumen_llamada?: string | null;
+  sentimiento?: string | null;
+  grabacion_url?: string | null;
+  motivo_fin?: string | null;
   created_at: string;
 }
 

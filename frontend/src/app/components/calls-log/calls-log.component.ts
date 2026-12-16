@@ -11,7 +11,9 @@ import {
   PhoneCall,
   PhoneForwarded,
   PhoneIncoming,
+  Sparkles,
   User,
+  Volume2,
 } from 'lucide-angular';
 import { PosStoreService } from '../../services/pos-store.service';
 import { RegistroLlamada } from '../../models/pos.models';
@@ -84,12 +86,22 @@ import { RegistroLlamada } from '../../models/pos.models';
                 </div>
 
                 <div class="flex flex-wrap items-center justify-between gap-2">
-                  <span
-                    class="px-2.5 py-0.5 rounded-full text-[11px] font-bold"
-                    [ngClass]="intentBadgeClass(ll.intencion)"
-                  >
-                    {{ ll.intencion }}
-                  </span>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span
+                      class="px-2.5 py-0.5 rounded-full text-[11px] font-bold"
+                      [ngClass]="intentBadgeClass(ll.intencion)"
+                    >
+                      {{ ll.intencion }}
+                    </span>
+                    @if (ll.sentimiento) {
+                      <span
+                        class="px-2 py-0.5 rounded-full text-[10px] font-bold capitalize border"
+                        [ngClass]="sentimentBadgeClass(ll.sentimiento)"
+                      >
+                        {{ ll.sentimiento }}
+                      </span>
+                    }
+                  </div>
 
                   <span class="tabular-nums text-xs text-slate-500 inline-flex items-center gap-1">
                     <lucide-icon [img]="icons.Clock" class="w-3 h-3"></lucide-icon>
@@ -177,6 +189,58 @@ import { RegistroLlamada } from '../../models/pos.models';
               }
             </div>
 
+            <!-- Post-Call AI Summary, Sentiment & Audio Recording -->
+            @if (call.resumen_llamada || call.sentimiento || call.grabacion_url) {
+              <div class="px-5 py-3.5 bg-indigo-50/40 border-b border-slate-200 space-y-2.5">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="inline-flex items-center gap-1.5 text-xs font-extrabold text-indigo-950">
+                    <lucide-icon [img]="icons.Sparkles" class="w-3.5 h-3.5 text-indigo-600"></lucide-icon>
+                    Análisis Post-Llamada Vapi.ai
+                  </span>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    @if (call.sentimiento) {
+                      <span
+                        class="px-2.5 py-0.5 rounded-full text-[11px] font-bold capitalize border"
+                        [ngClass]="sentimentBadgeClass(call.sentimiento)"
+                      >
+                        Sentimiento: {{ call.sentimiento }}
+                      </span>
+                    }
+                    @if (call.motivo_fin) {
+                      <span class="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-[10px] font-mono text-slate-600">
+                        {{ call.motivo_fin }}
+                      </span>
+                    }
+                  </div>
+                </div>
+
+                @if (call.resumen_llamada) {
+                  <p class="text-xs text-slate-700 leading-relaxed bg-white/90 rounded-xl px-3 py-2 border border-indigo-100">
+                    {{ call.resumen_llamada }}
+                  </p>
+                }
+
+                @if (call.grabacion_url) {
+                  <div class="flex flex-wrap items-center gap-2.5 pt-0.5">
+                    <span class="inline-flex items-center gap-1 text-[11px] font-bold text-slate-700">
+                      <lucide-icon [img]="icons.Volume2" class="w-3.5 h-3.5 text-indigo-600"></lucide-icon>
+                      Grabación:
+                    </span>
+                    <audio controls [src]="call.grabacion_url" class="h-8 flex-1 min-w-[200px] max-w-md"></audio>
+                    <a
+                      [href]="call.grabacion_url"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="text-[11px] font-bold text-indigo-700 hover:underline inline-flex items-center gap-1"
+                    >
+                      Abrir audio
+                      <lucide-icon [img]="icons.ArrowUpRight" class="w-3 h-3"></lucide-icon>
+                    </a>
+                  </div>
+                }
+              </div>
+            }
+
             <!-- Chat Transcript -->
             <div class="p-5 space-y-3.5 bg-[#F8FAFC] max-h-[calc(100vh-300px)] overflow-y-auto">
               @for (msg of call.transcripcion; track $index) {
@@ -239,6 +303,8 @@ export class CallsLogComponent {
     User,
     MessageCircle,
     PhoneForwarded,
+    Sparkles,
+    Volume2,
   };
 
   readonly selectedCallId = signal<number | null>(null);
@@ -260,8 +326,15 @@ export class CallsLogComponent {
     const lower = intencion.toLowerCase();
     if (lower.includes('transfer')) return 'bg-rose-100 text-rose-800';
     if (lower.includes('cancel')) return 'bg-rose-50 text-rose-700';
-    if (lower.includes('reserv')) return 'bg-amber-100 text-amber-800';
-    if (lower.includes('pedido')) return 'bg-indigo-100 text-indigo-800';
+    if (lower.includes('reserv') || lower.includes('reagend')) return 'bg-amber-100 text-amber-800';
+    if (lower.includes('pedido') || lower.includes('cotiz')) return 'bg-indigo-100 text-indigo-800';
     return 'bg-emerald-100 text-emerald-800';
+  }
+
+  sentimentBadgeClass(sentimiento: string): string {
+    const s = sentimiento.toLowerCase();
+    if (s.includes('positiv')) return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+    if (s.includes('negativ')) return 'bg-rose-50 text-rose-700 border-rose-200';
+    return 'bg-slate-100 text-slate-700 border-slate-200';
   }
 }

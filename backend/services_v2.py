@@ -251,8 +251,12 @@ def serialize_public_tracking(orden: Orden, cfg: ConfiguracionRestaurante) -> di
         "descuento": float(orden.descuento or 0),
         "codigo_cupon": orden.codigo_cupon,
         "impuestos": float(orden.impuestos),
+        "costo_envio": float(orden.costo_envio or 0),
         "propina": float(orden.propina or 0),
         "total": float(orden.total),
+        "pago_con_efectivo": float(orden.pago_con_efectivo) if orden.pago_con_efectivo is not None else None,
+        "cambio_efectivo": float(orden.cambio_efectivo) if orden.cambio_efectivo is not None else None,
+        "notas_generales": orden.notas_generales,
         "motivo_cancelacion": orden.motivo_cancelacion,
         "created_at": orden.created_at.isoformat(),
         "items": [

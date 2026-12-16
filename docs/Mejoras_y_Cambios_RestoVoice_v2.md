@@ -166,7 +166,7 @@ Se ejecutaron pruebas automatizadas de extremo a extremo sobre el backend y comp
 
 ## 5. Nota Operativa para Vapi.ai en Producción
 
-Tras desplegar estos cambios en Render (`git push`), para que tu asistente telefónico real en **Vapi.ai** utilice las **3 nuevas herramientas** (`consultar_historial_cliente`, `modificar_orden`, `validar_cupon`) y el System Prompt actualizado con upselling y memoria de cliente:
+Tras desplegar estos cambios en Render (`git push`), para que tu asistente telefónico real en **Vapi.ai** utilice las **17 herramientas**, el **blindaje de pronunciación en español de México (MXN)**, mensajes de espera naturales y análisis post-llamada:
 
 1. Ejecuta nuevamente `setup_vapi.py` apuntando a tu URL de Render:
    ```powershell
@@ -174,3 +174,29 @@ Tras desplegar estos cambios en Render (`git push`), para que tu asistente telef
    .\.venv\Scripts\python.exe setup_vapi.py --webhook-url https://restovoice-ai-pos.onrender.com/api/ai/vapi-webhook
    ```
 2. En el panel de Vapi.ai, haz clic en el botón naranja **Publish** para publicar la versión actualizada del asistente.
+
+---
+
+## 6. Actualización v2.1 — Blindaje Numérico/MXN y 5 Nuevas Herramientas para Vapi.ai
+
+### A. Blindaje de Pronunciación Numérica y Moneda MXN en 3 Capas
+1. **Motor determinístico en backend (`backend/spanish_speech.py` + webhook `/api/ai/vapi-webhook`):**
+   * Convierte todos los precios unitarios/menú a `"pesos"` natural sin abreviaturas (ej. `$215.00` → `"doscientos quince pesos"`, centavos solo si son > 0: `"con sesenta centavos"`).
+   * En el **total final** de cotizaciones y pedidos agrega explícitamente `"pesos mexicanos"` (ej. `"doscientos sesenta y un pesos mexicanos con veinte centavos"`).
+   * Expande gramajes y unidades (`300g` → `"de trescientos gramos"`, `(3 pzas)` → `"con tres piezas"`), folios (`ORD-104` → `"orden ciento cuatro"`), horarios (`12:30 - 22:30` → `"de doce y media de la tarde a diez y media de la noche"`), porcentajes y teléfonos en pares mexicanos.
+   * Normaliza también cualquier mensaje de error devuelto por el webhook para que nunca escape un `$` o `MXN`.
+2. **System Prompt reforzado (`docs/vapi_retell_setup.md`):** Instruye al LLM a consumir directamente los campos hablados (`precio_hablado`, `total_hablado_mxn`, `guia_voz_espanol`, `resumen_hablado_mxn`).
+3. **Configuración de voz en Vapi (`backend/setup_vapi.py`):** Desactiva los formateadores ingleses por defecto (`dollarAmount`, `number`) mediante `voice.chunkPlan.formatPlan.formattersEnabled = ["markdown", "stripAsterisk"]` y define reemplazos explícitos (`MXN` → `pesos mexicanos`, `ORD-` → `orden `, `pzas` → `piezas`).
+
+### B. Nuevas Capacidades y 5 Nuevas Herramientas (Total: 17 Tools)
+1. **`cotizar_orden` (`POST /api/ai/cotizar-orden`):** Calcula subtotal, cupón, IVA, costo de envío configurable, propina, total en pesos mexicanos, cambio en efectivo y tiempo estimado KDS **antes** de confirmar el pedido.
+2. **`consultar_tiempo_espera` (`GET /api/ai/tiempo-espera`):** Estima minutos dinámicamente según las comandas activas (`pendiente` y `preparando`) en cocina (KDS).
+3. **`buscar_en_menu` (`GET /api/ai/menu/buscar`):** Filtra platillos disponibles por presupuesto máximo, antojos, dieta (vegetariano, picante, niños) o exclusión de alérgenos (ej. sin mariscos).
+4. **`cancelar_orden` (`PATCH /api/ai/ordenes/{folio}/cancelar`):** Cancela por llamada **únicamente** si sigue `pendiente` y se valida folio + teléfono o nombre del titular (HTTP `403` si no coincide; HTTP `409` si ya está `preparando`/`lista` ofreciendo transferir a recepción).
+5. **`reagendar_reservacion` (`PATCH /api/ai/reservaciones/{id}/reagendar`):** Cambia fecha/hora/personas y reasigna mesa óptima en un solo paso sin cancelar, reiniciando el recordatorio SMS de 1 hora antes.
+
+### C. Operación, Horario Local, Efectivo y Post-Llamada
+* **Zona horaria configurable + control abierto/cerrado + switch Modo Demo:** Editables en Ajustes del POS (`zona_horaria`, `aceptar_pedidos_fuera_horario`). Fuera de horario, Vapi no toma pedidos inmediatos pero responde dudas y agenda reservaciones futuras; con Modo Demo ON permite pruebas a cualquier hora.
+* **Tarifa de envío a domicilio configurable:** `costo_envio_domicilio` y umbral opcional `envio_gratis_desde` integrados en cotizaciones, pedidos y Ajustes del POS.
+* **Billete y cambio en efectivo (`pago_con_efectivo` / `cambio_efectivo`):** Vapi pregunta con qué billete pagará y el KDS muestra el cambio exacto a llevar en la tarjeta de comanda.
+* **Telefonía Vapi y Post-Llamada enriquecida:** Frases naturales de espera (`request-start`) en cada tool, `stopSpeakingPlan` y `silenceTimeoutSeconds: 25`, `analysisPlan` para resumen y sentimiento, y visualización en el POS (`calls-log.component.ts`) de resumen automático, badge de sentimiento y reproductor `<audio>` de la grabación de Vapi.

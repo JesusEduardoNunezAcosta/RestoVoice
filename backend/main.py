@@ -42,10 +42,12 @@ from models import (
 )
 from notifications import notification_service
 from schemas import (
+    CancelarOrdenAIRequest,
     ConfiguracionRestauranteOut,
     ConfiguracionRestauranteUpdate,
     CorteCajaCreate,
     CorteCajaOut,
+    CotizarOrdenAIRequest,
     CuponCreate,
     CuponOut,
     CuponUpdate,
@@ -71,6 +73,7 @@ from schemas import (
     ProductoOut,
     ProductoStockUpdate,
     ProductoUpdate,
+    ReagendarReservacionAIRequest,
     RegistroAuditoriaOut,
     RegistroLlamadaOut,
     ReporteNombreTrollCreate,
@@ -96,6 +99,17 @@ from services_v2 import (
     next_corte_folio,
     restore_stock_for_order,
     serialize_public_tracking,
+)
+from spanish_speech import (
+    folio_to_spanish,
+    get_local_restaurant_status,
+    int_to_spanish,
+    minutes_range_to_spanish,
+    normalize_text_for_speech,
+    percent_to_spanish,
+    phone_to_spanish,
+    price_to_spanish,
+    time_to_spanish,
 )
 
 
@@ -597,8 +611,12 @@ def _serialize_orden(orden: Orden, base_url: Optional[str] = None) -> OrdenOut:
         descuento=float(orden.descuento or 0),
         codigo_cupon=orden.codigo_cupon,
         impuestos=float(orden.impuestos),
+        costo_envio=float(orden.costo_envio or 0),
         propina=float(orden.propina or 0),
         total=float(orden.total),
+        pago_con_efectivo=float(orden.pago_con_efectivo) if orden.pago_con_efectivo is not None else None,
+        cambio_efectivo=float(orden.cambio_efectivo) if orden.cambio_efectivo is not None else None,
+        notas_generales=orden.notas_generales,
         iva_incluido=orden.iva_incluido,
         estado=orden.estado,
         pagada=orden.pagada,
@@ -829,25 +847,75 @@ def _resolve_item_modifiers(prod: Producto, raw_mods: Optional[list[dict[str, An
     return resolved, _q2(extra_sum)
 
 
+def _compute_delivery_fee(cfg: ConfiguracionRestaurante, tipo: TipoOrden, net_after_discount: Decimal) -> tuple[Decimal, bool, Optional[Decimal]]:
+    """Calcula tarifa de envío a domicilio. Retorna (costo_envio, envio_gratis_aplicado, faltante_para_gratis)."""
+    if tipo != TipoOrden.domicilio:
+        return Decimal("0.00"), False, None
+    base_fee = _q2(Decimal(cfg.costo_envio_domicilio or 0))
+    if base_fee <= Decimal("0.00"):
+        return Decimal("0.00"), False, None
+    threshold = Decimal(cfg.envio_gratis_desde) if cfg.envio_gratis_desde is not None else None
+    if threshold is not None and threshold > Decimal("0.00"):
+        if net_after_discount >= threshold:
+            return Decimal("0.00"), True, Decimal("0.00")
+        return base_fee, False, _q2(threshold - net_after_discount)
+    return base_fee, False, None
+
+
+def _compute_dynamic_kitchen_eta(db: Session, tipo: str = "recoger") -> dict[str, Any]:
+    """Calcula tiempo estimado dinámico en base a la carga real de órdenes activas en el KDS."""
+    active_orders = (
+        db.query(Orden)
+        .options(joinedload(Orden.detalles))
+        .filter(Orden.estado.in_([EstadoOrden.pendiente, EstadoOrden.preparando]))
+        .all()
+    )
+    ordenes_en_cola = len(active_orders)
+    platillos_en_cola = sum(sum(int(d.cantidad) for d in o.detalles) for o in active_orders)
+    prep_min = min(55, 15 + ordenes_en_cola * 3 + (platillos_en_cola // 3))
+    prep_max = prep_min + 5
+
+    t_norm = (tipo or "recoger").strip().lower()
+    if t_norm == "domicilio":
+        min_m = prep_min + 15
+        max_m = prep_max + 20
+    else:
+        min_m = prep_min
+        max_m = prep_max
+
+    carga = "baja" if ordenes_en_cola <= 2 else ("media" if ordenes_en_cola <= 5 else "alta")
+    return {
+        "tipo": t_norm,
+        "ordenes_en_cola": ordenes_en_cola,
+        "platillos_en_cola": platillos_en_cola,
+        "carga_cocina": carga,
+        "min_minutos": min_m,
+        "max_minutos": max_m,
+        "tiempo_estimado_hablado": minutes_range_to_spanish(min_m, max_m),
+    }
+
+
 def _recalculate_order_totals(
     *,
     raw_sum: Decimal,
     iva_incluido: bool,
     descuento: Decimal,
     propina: Decimal,
+    costo_envio: Decimal = Decimal("0.00"),
 ) -> tuple[Decimal, Decimal, Decimal, Decimal]:
     """Retorna (subtotal, descuento, impuestos, total)."""
     desc_clamped = _q2(min(raw_sum, max(Decimal("0.00"), descuento)))
     net_raw = _q2(max(Decimal("0.00"), raw_sum - desc_clamped))
     prop = _q2(max(Decimal("0.00"), propina))
+    envio = _q2(max(Decimal("0.00"), costo_envio))
     if iva_incluido:
         subtotal = _q2(net_raw / (Decimal("1.00") + IVA_RATE))
         impuestos = _q2(net_raw - subtotal)
-        total = _q2(net_raw + prop)
+        total = _q2(net_raw + prop + envio)
     else:
         subtotal = _q2(raw_sum)
         impuestos = _q2(net_raw * IVA_RATE)
-        total = _q2(net_raw + impuestos + prop)
+        total = _q2(net_raw + impuestos + prop + envio)
     return subtotal, desc_clamped, impuestos, total
 
 
@@ -866,6 +934,8 @@ def _build_and_save_order(
     items: list[dict[str, Any]],
     propina: float = 0.0,
     codigo_cupon: Optional[str] = None,
+    pago_con_efectivo: Optional[float] = None,
+    notas_generales: Optional[str] = None,
     empleado_nombre: Optional[str] = None,
     empleado_rol: Optional[str] = None,
 ) -> tuple[Orden, list[Producto]]:
@@ -929,13 +999,30 @@ def _build_and_save_order(
         cupon_aplicado = cupon_obj.codigo
         cupon_obj.usos_actuales += 1
 
+    cfg = _get_or_init_config(db)
+    net_after_discount = _q2(max(Decimal("0.00"), raw_sum - descuento_amt))
+    costo_envio_dec, _, _ = _compute_delivery_fee(cfg, tipo, net_after_discount)
+
     propina_dec = _q2(Decimal(str(propina or 0)))
     subtotal, descuento_amt, impuestos, total = _recalculate_order_totals(
         raw_sum=raw_sum,
         iva_incluido=iva_incluido,
         descuento=descuento_amt,
         propina=propina_dec,
+        costo_envio=costo_envio_dec,
     )
+
+    pago_ef_dec: Optional[Decimal] = None
+    cambio_ef_dec: Optional[Decimal] = None
+    nota_final = (notas_generales or "").strip() or None
+    if pago_con_efectivo is not None and float(pago_con_efectivo) > 0:
+        pago_ef_dec = _q2(Decimal(str(pago_con_efectivo)))
+        if pago_ef_dec >= total:
+            cambio_ef_dec = _q2(pago_ef_dec - total)
+            aviso_cambio = f"Paga con ${float(pago_ef_dec):.2f} MXN · Llevar cambio de ${float(cambio_ef_dec):.2f} MXN"
+        else:
+            aviso_cambio = f"Indicó billete de ${float(pago_ef_dec):.2f} MXN"
+        nota_final = f"{nota_final} · {aviso_cambio}" if nota_final else aviso_cambio
 
     folio = _next_folio(db)
     orden = Orden(
@@ -950,8 +1037,12 @@ def _build_and_save_order(
         descuento=descuento_amt,
         codigo_cupon=cupon_aplicado,
         impuestos=impuestos,
+        costo_envio=costo_envio_dec,
         propina=propina_dec,
         total=total,
+        pago_con_efectivo=pago_ef_dec,
+        cambio_efectivo=cambio_ef_dec,
+        notas_generales=nota_final,
         iva_incluido=iva_incluido,
         estado=EstadoOrden.pendiente,
         pagada=pagada,
@@ -1113,7 +1204,7 @@ def get_public_order_tracking(folio: str, db: Session = Depends(get_db)):
 def health_check():
     return {
         "status": "ok",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "service": "RestoVoice AI + POS",
         "database_driver": "postgresql" if DATABASE_URL.startswith("postgresql") else "sqlite",
         "ai_voice_agent": "online",
@@ -1145,6 +1236,18 @@ async def update_configuracion(body: ConfiguracionRestauranteUpdate, db: Session
         cfg.sugerencias_upsell = body.sugerencias_upsell
     if body.public_base_url is not None and body.public_base_url.strip():
         cfg.public_base_url = body.public_base_url.strip().rstrip("/")
+    if body.zona_horaria is not None and body.zona_horaria.strip():
+        cfg.zona_horaria = body.zona_horaria.strip()
+    if body.aceptar_pedidos_fuera_horario is not None:
+        cfg.aceptar_pedidos_fuera_horario = bool(body.aceptar_pedidos_fuera_horario)
+    if body.costo_envio_domicilio is not None:
+        cfg.costo_envio_domicilio = _q2(Decimal(str(body.costo_envio_domicilio)))
+    if "envio_gratis_desde" in body.model_fields_set:
+        cfg.envio_gratis_desde = (
+            _q2(Decimal(str(body.envio_gratis_desde)))
+            if body.envio_gratis_desde is not None and body.envio_gratis_desde > 0
+            else None
+        )
     db.commit()
     db.refresh(cfg)
     out = ConfiguracionRestauranteOut.model_validate(cfg)
@@ -1682,6 +1785,8 @@ async def create_orden_pos(
         items=[i.model_dump() for i in body.items],
         propina=body.propina,
         codigo_cupon=body.codigo_cupon,
+        pago_con_efectivo=body.pago_con_efectivo,
+        notas_generales=body.notas_generales,
         empleado_nombre=body.empleado_nombre,
         empleado_rol=body.empleado_rol,
     )
@@ -2194,7 +2299,7 @@ def list_llamadas(db: Session = Depends(get_db)):
 # ---------------------------------------------------------------------------
 @app.get("/api/ai/tools-schema")
 def get_ai_tools_schema():
-    """JSON Schema oficial con las 12 Tools listo para OpenAI Function Calling, Vapi.ai y Retell AI."""
+    """JSON Schema oficial con las 17 Tools listo para OpenAI Function Calling, Vapi.ai y Retell AI."""
     return {
         "provider_compatibility": ["OpenAI Function Calling", "Vapi.ai", "Retell AI"],
         "base_url_hint": "http://localhost:8000",
@@ -2203,7 +2308,7 @@ def get_ai_tools_schema():
                 "type": "function",
                 "function": {
                     "name": "consultar_info_restaurante",
-                    "description": "Obtiene la información actualizada del restaurante (nombre, dirección, referencias de ubicación, horarios por día, métodos de pago aceptados, teléfono de recepción, servicios y sugerencias de upsell activas).",
+                    "description": "Obtiene la información actualizada del restaurante (nombre, dirección, referencias, horarios por día, estado abierto/cerrado ahora, saludo según hora local, métodos de pago, tarifa de envío a domicilio, teléfono de recepción, servicios y sugerencias de upsell).",
                     "endpoint": {"method": "GET", "path": "/api/ai/info-restaurante"},
                     "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
                 },
@@ -2212,9 +2317,39 @@ def get_ai_tools_schema():
                 "type": "function",
                 "function": {
                     "name": "consultar_menu",
-                    "description": "Obtiene únicamente los platillos y bebidas disponibles actualmente con stock por porciones, modificadores/extras con precio, sugerencias de upselling del día y cupones vigentes.",
+                    "description": "Obtiene únicamente los platillos y bebidas disponibles actualmente con precios hablados en pesos mexicanos, stock por porciones, modificadores/extras, sugerencias de upselling del día y cupones vigentes.",
                     "endpoint": {"method": "GET", "path": "/api/ai/menu"},
                     "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "buscar_en_menu",
+                    "description": "Filtra el menú disponible por antojo, categoría, dieta (vegetariano, sin mariscos, picante, postres, bebidas, niños), presupuesto máximo en MXN o ingrediente/alérgeno a excluir, devolviendo máximo 6 opciones listas para decir en voz alta.",
+                    "endpoint": {"method": "GET", "path": "/api/ai/menu/buscar"},
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "consulta": {
+                                "type": "string",
+                                "description": "Antojo, dieta o palabra clave (ej. vegetariano, sin mariscos, hamburguesa, postre, picante).",
+                            },
+                            "precio_maximo": {
+                                "type": "number",
+                                "description": "Presupuesto máximo por platillo en pesos mexicanos.",
+                            },
+                            "categoria": {
+                                "type": "string",
+                                "description": "Categoría opcional (Entradas, Platos Fuertes, Hamburguesas, Tacos, Bebidas, Postres).",
+                            },
+                            "excluir_ingrediente": {
+                                "type": "string",
+                                "description": "Alérgeno o ingrediente a evitar (ej. camarón, mariscos, queso, chorizo, nuez).",
+                            },
+                        },
+                        "additionalProperties": False,
+                    },
                 },
             },
             {
@@ -2232,6 +2367,25 @@ def get_ai_tools_schema():
                             }
                         },
                         "required": ["telefono"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "consultar_tiempo_espera",
+                    "description": "Calcula el tiempo estimado actual de preparación o entrega a domicilio en base a la carga real de comandas en cocina (KDS) y confirma si el restaurante está abierto en este momento.",
+                    "endpoint": {"method": "GET", "path": "/api/ai/tiempo-espera"},
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "tipo": {
+                                "type": "string",
+                                "enum": ["recoger", "domicilio"],
+                                "description": "Modalidad del pedido para estimar tiempo (recoger o domicilio).",
+                            }
+                        },
                         "additionalProperties": False,
                     },
                 },
@@ -2304,6 +2458,40 @@ def get_ai_tools_schema():
             {
                 "type": "function",
                 "function": {
+                    "name": "reagendar_reservacion",
+                    "description": "Reagenda una reservación confirmada existente en un solo paso (cambia fecha/hora, número de personas o notas y reasigna mesa óptima si es necesario) sin tener que cancelarla.",
+                    "endpoint": {"method": "PATCH", "path": "/api/ai/reservaciones/{reservacion_id}/reagendar"},
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "reservacion_id": {
+                                "type": "integer",
+                                "description": "ID numérico de la reservación (obtenido previamente con consultar_reservacion).",
+                            },
+                            "fecha_hora": {
+                                "type": "string",
+                                "format": "date-time",
+                                "description": "Nueva fecha y hora solicitada en formato ISO-8601.",
+                            },
+                            "personas": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 20,
+                                "description": "Nuevo número de personas si el cliente lo cambia.",
+                            },
+                            "notas": {
+                                "type": "string",
+                                "description": "Notas actualizadas opcionales.",
+                            },
+                        },
+                        "required": ["reservacion_id", "fecha_hora"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
                     "name": "cancelar_reservacion",
                     "description": "Cancela una reservación existente por su ID, libera la mesa asignada regresándola a estado libre, notifica al POS vía WebSocket y envía confirmación de cancelación por SMS.",
                     "endpoint": {"method": "PATCH", "path": "/api/ai/reservaciones/{reservacion_id}/cancelar"},
@@ -2340,8 +2528,52 @@ def get_ai_tools_schema():
             {
                 "type": "function",
                 "function": {
+                    "name": "cotizar_orden",
+                    "description": "Calcula una cotización exacta (subtotal, cupón, IVA, costo de envío a domicilio, propina, total en pesos mexicanos, cambio para billete en efectivo y tiempo estimado de cocina) ANTES de crear la orden para que el cliente confirme.",
+                    "endpoint": {"method": "POST", "path": "/api/ai/cotizar-orden"},
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "tipo": {"type": "string", "enum": ["recoger", "domicilio", "mesa"]},
+                            "codigo_cupon": {"type": "string", "description": "Código de cupón opcional."},
+                            "propina": {"type": "number", "description": "Propina opcional en MXN."},
+                            "pago_con_efectivo": {"type": "number", "description": "Denominación del billete si paga en efectivo (ej. 500) para calcular su cambio."},
+                            "items": {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "producto_id": {"type": "integer"},
+                                        "nombre_producto": {"type": "string"},
+                                        "cantidad": {"type": "integer", "minimum": 1},
+                                        "notas": {"type": "string"},
+                                        "modificadores": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "nombre": {"type": "string"},
+                                                    "precio_extra": {"type": "number"},
+                                                },
+                                                "required": ["nombre"],
+                                            },
+                                        },
+                                    },
+                                    "required": ["cantidad"],
+                                },
+                            },
+                        },
+                        "required": ["tipo", "items"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
                     "name": "crear_orden",
-                    "description": "Crea una orden telefónica (para recoger o a domicilio), valida disponibilidad/stock, aplica cupón de descuento o propina si aplica, calcula totales con IVA en servidor, envía SMS con enlace de seguimiento en vivo y la manda directo al monitor de cocina.",
+                    "description": "Crea una orden telefónica (para recoger o a domicilio), valida horario abierto y disponibilidad/stock, aplica cupón, envío y cambio en efectivo si aplica, calcula totales con IVA en servidor, envía SMS con enlace de seguimiento en vivo y la manda directo al monitor de cocina.",
                     "endpoint": {"method": "POST", "path": "/api/ai/ordenes"},
                     "parameters": {
                         "type": "object",
@@ -2354,6 +2586,14 @@ def get_ai_tools_schema():
                                 "type": "string",
                                 "enum": ["efectivo", "tarjeta", "transferencia"],
                                 "description": "Método de pago elegido por el cliente (efectivo, tarjeta o transferencia).",
+                            },
+                            "pago_con_efectivo": {
+                                "type": "number",
+                                "description": "Monto del billete con el que pagará en efectivo (ej. 500) para mandar cambio en la comanda.",
+                            },
+                            "notas_generales": {
+                                "type": "string",
+                                "description": "Indicaciones generales de entrega o alergias importantes para cocina/repartidor.",
                             },
                             "codigo_cupon": {"type": "string", "description": "Código de cupón de descuento opcional (ej. BIENVENIDO10)."},
                             "propina": {"type": "number", "description": "Propina opcional en MXN."},
@@ -2428,6 +2668,25 @@ def get_ai_tools_schema():
             {
                 "type": "function",
                 "function": {
+                    "name": "cancelar_orden",
+                    "description": "Cancela un pedido telefónico ÚNICAMENTE si sigue en estado 'pendiente' y se valida el folio junto con el teléfono o nombre del titular. Si ya está en preparación o lista, indica que solo el administrador en recepción puede autorizar la cancelación.",
+                    "endpoint": {"method": "PATCH", "path": "/api/ai/ordenes/{folio}/cancelar"},
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "folio": {"type": "string", "description": "Folio de la orden a cancelar (ej. ORD-104 o 104)."},
+                            "telefono": {"type": "string", "description": "Teléfono del titular para verificación de seguridad."},
+                            "cliente_nombre": {"type": "string", "description": "Nombre del titular si llama desde otro teléfono."},
+                            "motivo": {"type": "string", "description": "Motivo breve de la cancelación."},
+                        },
+                        "required": ["folio"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
                     "name": "consultar_estado_orden",
                     "description": "Consulta el estatus en vivo de una orden en cocina usando su folio (ej. ORD-101) o teléfono del cliente.",
                     "endpoint": {"method": "GET", "path": "/api/ai/ordenes/{folio_o_telefono}"},
@@ -2469,17 +2728,28 @@ def get_ai_tools_schema():
 
 @app.get("/api/ai/info-restaurante")
 def ai_get_info_restaurante(db: Session = Depends(get_db)):
-    """Herramienta FAQ: devuelve la base de conocimiento en vivo desde configuracion_restaurante."""
+    """Herramienta FAQ: devuelve la base de conocimiento en vivo + estado de horario local hablado."""
     cfg = _get_or_init_config(db)
     upsells_activos = [u for u in (cfg.sugerencias_upsell or []) if u.get("activo", True)]
+    status_horario = get_local_restaurant_status(cfg.horarios_por_dia or {}, cfg.zona_horaria or "America/Hermosillo")
+    envio_dec = Decimal(cfg.costo_envio_domicilio or 0)
+    gratis_dec = Decimal(cfg.envio_gratis_desde) if cfg.envio_gratis_desde is not None else None
     return {
         "nombre_restaurante": cfg.nombre_restaurante,
         "direccion_completa": cfg.direccion_completa,
         "referencia_ubicacion": cfg.referencia_ubicacion,
         "horarios_por_dia": cfg.horarios_por_dia,
+        "horarios_hablados": status_horario["horarios_hablados"],
+        "estado_horario": status_horario,
+        "aceptar_pedidos_fuera_horario": bool(cfg.aceptar_pedidos_fuera_horario),
         "telefono_recepcion": cfg.telefono_recepcion,
-        "metodos_pago_aceptados": cfg.metodos_pago_aceptados,
+        "telefono_recepcion_hablado": phone_to_spanish(cfg.telefono_recepcion),
+        "metodos_pago_aceptados": [normalize_text_for_speech(m) for m in (cfg.metodos_pago_aceptados or [])],
         "servicios_disponibles": cfg.servicios_disponibles,
+        "costo_envio_domicilio": float(envio_dec),
+        "costo_envio_hablado": "sin costo" if envio_dec <= 0 else price_to_spanish(envio_dec),
+        "envio_gratis_desde": float(gratis_dec) if gratis_dec is not None else None,
+        "envio_gratis_desde_hablado": price_to_spanish(gratis_dec) if gratis_dec and gratis_dec > 0 else None,
         "sugerencias_upsell": upsells_activos,
     }
 
@@ -2493,36 +2763,294 @@ def ai_get_menu(db: Session = Depends(get_db)):
         .all()
     )
     cfg = _get_or_init_config(db)
+    status_horario = get_local_restaurant_status(cfg.horarios_por_dia or {}, cfg.zona_horaria or "America/Hermosillo")
     agrupado: dict[str, list[dict[str, Any]]] = {}
     for p in disponibles:
         item_dict: dict[str, Any] = {
             "id": p.id,
             "nombre": p.nombre,
-            "descripcion": p.descripcion,
+            "nombre_hablado": normalize_text_for_speech(p.nombre),
+            "descripcion": normalize_text_for_speech(p.descripcion),
             "precio_mxn": float(p.precio),
+            "precio_hablado": price_to_spanish(p.precio, include_mxn=False),
         }
         if p.controlar_stock and p.stock_disponible is not None:
             item_dict["porciones_disponibles"] = p.stock_disponible
+            item_dict["porciones_hablado"] = f"{int_to_spanish(p.stock_disponible, feminine=True)} {'porción' if p.stock_disponible == 1 else 'porciones'}"
         if p.modificadores:
-            item_dict["modificadores"] = p.modificadores
+            item_dict["modificadores"] = [
+                {
+                    "nombre": m.get("nombre"),
+                    "precio_extra": float(m.get("precio_extra") or 0),
+                    "precio_extra_hablado": (
+                        "sin costo extra"
+                        if float(m.get("precio_extra") or 0) <= 0
+                        else price_to_spanish(m.get("precio_extra") or 0, include_mxn=False)
+                    ),
+                }
+                for m in p.modificadores
+            ]
         agrupado.setdefault(p.categoria, []).append(item_dict)
 
     upsells_activos = [u for u in (cfg.sugerencias_upsell or []) if u.get("activo", True)]
     cupones_activos = db.query(CuponDescuento).filter(CuponDescuento.activo == True).all()  # noqa: E712
     return {
         "restaurante": cfg.nombre_restaurante,
-        "moneda": "MXN",
+        "moneda": "pesos mexicanos",
+        "abierto_ahora": status_horario["abierto_ahora"],
+        "saludo_dinamico": status_horario["saludo_dinamico"],
         "total_disponibles": len(disponibles),
-        "horarios_por_dia": cfg.horarios_por_dia,
+        "horarios_hablados": status_horario["horarios_hablados"],
         "categorias": agrupado,
         "sugerencias_upsell_dia": [
-            {"titulo": u.get("titulo"), "mensaje_sugerido": u.get("mensaje_ia"), "precio_mxn": u.get("precio_sugerido")}
+            {
+                "titulo": u.get("titulo"),
+                "mensaje_sugerido": normalize_text_for_speech(u.get("mensaje_ia")),
+                "precio_hablado": price_to_spanish(u.get("precio_sugerido") or 0, include_mxn=False),
+            }
             for u in upsells_activos
         ],
         "cupones_vigentes": [
-            {"codigo": c.codigo, "descripcion": c.descripcion}
+            {"codigo": c.codigo, "descripcion": normalize_text_for_speech(c.descripcion)}
             for c in cupones_activos
         ],
+    }
+
+
+@app.get("/api/ai/menu/buscar")
+def ai_buscar_en_menu(
+    consulta: Optional[str] = Query(default=None),
+    precio_maximo: Optional[float] = Query(default=None, ge=1),
+    categoria: Optional[str] = Query(default=None),
+    excluir_ingrediente: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    """Herramienta Voz IA: filtra platillos disponibles por dieta, alergias, antojo o presupuesto."""
+    disponibles = (
+        db.query(Producto)
+        .filter(Producto.disponible == True)  # noqa: E712
+        .order_by(Producto.precio.asc(), Producto.nombre.asc())
+        .all()
+    )
+
+    q_norm = _norm(consulta if isinstance(consulta, str) else "")
+    cat_norm = _norm(categoria if isinstance(categoria, str) else "")
+    excl_norm = _norm(excluir_ingrediente if isinstance(excluir_ingrediente, str) else "")
+    if not isinstance(precio_maximo, (int, float)):
+        precio_maximo = None
+
+    meat_terms = ("res", "carne", "pollo", "arrachera", "rib eye", "ribeye", "chorizo", "tocino", "hamburguesa", "smash", "camaron", "salmon", "marisco", "pescado", "bife")
+    seafood_terms = ("camaron", "salmon", "marisco", "pescado", "atun", "pulpo", "calamar")
+    spicy_terms = ("picante", "chile", "habanero", "chipotle", "jalapeno", "salsa verde", "diabla", "serrano")
+    kids_terms = ("hamburguesa", "papas", "churros", "pastel", "queso", "horchata", "limonada", "enchiladas")
+
+    wants_veg = any(k in q_norm for k in ("vegetarian", "vegano", "sin carne", "verde"))
+    wants_no_seafood = "sin marisco" in q_norm or "alergia a marisco" in q_norm or "sin camaron" in q_norm or "sin pescado" in q_norm
+    wants_spicy = any(k in q_norm for k in ("picante", "picoso", "enchiloso", "chile"))
+    wants_kids = any(k in q_norm for k in ("nino", "ninos", "infantil", "peque", "chiquito"))
+    wants_cheap = any(k in q_norm for k in ("barato", "economico", "accesible"))
+
+    excl_tokens = [t for t in excl_norm.split() if len(t) >= 3]
+    if wants_no_seafood:
+        excl_tokens.extend(seafood_terms)
+
+    scored: list[tuple[float, Producto]] = []
+    for p in disponibles:
+        if precio_maximo is not None and float(p.precio) > precio_maximo:
+            continue
+        if cat_norm and cat_norm not in _norm(p.categoria):
+            continue
+
+        blob = _norm(f"{p.nombre} {p.descripcion} {p.categoria}")
+        if wants_veg and any(mt in blob for mt in meat_terms):
+            continue
+        if excl_tokens and any(et in blob for et in excl_tokens):
+            continue
+
+        score = 1.0
+        if wants_spicy:
+            if not any(st in blob for st in spicy_terms):
+                continue
+            score += 2.0
+        elif wants_kids:
+            if any(kt in blob for kt in kids_terms):
+                score += 2.0
+            else:
+                continue
+        elif wants_cheap:
+            score += max(0.0, (400.0 - float(p.precio)) / 100.0)
+        elif q_norm and not wants_veg and not wants_no_seafood:
+            q_tokens = [t for t in q_norm.split() if len(t) >= 3 and t not in ("algo", "tienes", "quiero", "para", "como", "menos", "pesos")]
+            if q_tokens:
+                hits = sum(1 for tok in q_tokens if tok in blob)
+                if hits == 0 and SequenceMatcher(None, q_norm, blob).ratio() < 0.25:
+                    continue
+                score += hits * 1.5
+
+        scored.append((score, p))
+
+    scored.sort(key=lambda pair: (-pair[0], float(pair[1].precio)))
+    top = [p for _, p in scored[:6]]
+
+    resultados = [
+        {
+            "id": p.id,
+            "nombre": p.nombre,
+            "nombre_hablado": normalize_text_for_speech(p.nombre),
+            "categoria": p.categoria,
+            "descripcion": normalize_text_for_speech(p.descripcion),
+            "precio_mxn": float(p.precio),
+            "precio_hablado": price_to_spanish(p.precio, include_mxn=False),
+        }
+        for p in top
+    ]
+
+    if resultados:
+        lista_hablada = "; ".join(f"{r['nombre_hablado']} en {r['precio_hablado']}" for r in resultados[:4])
+        resumen = f"Encontré {int_to_spanish(len(resultados), feminine=True)} opciones disponibles: {lista_hablada}."
+    else:
+        resumen = "No encontré platillos con esos filtros exactos, pero puedo ofrecerte otras opciones de la carta o comunicarte con cocina para confirmar ingredientes."
+
+    return {
+        "total_coincidencias": len(resultados),
+        "resultados": resultados,
+        "resumen_hablado": resumen,
+    }
+
+
+@app.get("/api/ai/tiempo-espera")
+def ai_get_tiempo_espera(
+    tipo: str = Query(default="recoger"),
+    db: Session = Depends(get_db),
+):
+    """Herramienta Voz IA: tiempo estimado dinámico basado en la carga actual de cocina (KDS)."""
+    cfg = _get_or_init_config(db)
+    status_horario = get_local_restaurant_status(cfg.horarios_por_dia or {}, cfg.zona_horaria or "America/Hermosillo")
+    eta = _compute_dynamic_kitchen_eta(db, tipo=tipo)
+    modalidad_txt = "para envío a domicilio" if eta["tipo"] == "domicilio" else "para recoger en restaurante"
+    if not status_horario["abierto_ahora"] and not cfg.aceptar_pedidos_fuera_horario:
+        prox = status_horario["proxima_apertura_hablada"] or "en nuestro próximo horario"
+        msg = f"En este momento nuestra cocina está cerrada; abrimos {prox}. Con gusto puedo agendarte una reservación."
+    else:
+        msg = f"Ahorita el tiempo estimado {modalidad_txt} es {eta['tiempo_estimado_hablado']}."
+    return {
+        **eta,
+        "abierto_ahora": status_horario["abierto_ahora"],
+        "saludo_dinamico": status_horario["saludo_dinamico"],
+        "horario_hoy_hablado": status_horario["horario_hoy_hablado"],
+        "mensaje_hablado": msg,
+    }
+
+
+@app.post("/api/ai/cotizar-orden")
+def ai_cotizar_orden(body: CotizarOrdenAIRequest, db: Session = Depends(get_db)):
+    """Herramienta Voz IA: cotiza un pedido (subtotal, cupón, IVA, envío, propina, cambio y ETA) sin crearlo aún."""
+    cfg = _get_or_init_config(db)
+    raw_sum = Decimal("0.00")
+    lineas: list[dict[str, Any]] = []
+    for raw_item in body.items:
+        prod = _resolve_producto(db, raw_item.producto_id, raw_item.nombre_producto)
+        if not prod.disponible:
+            raise HTTPException(
+                status_code=400,
+                detail=f"El platillo {normalize_text_for_speech(prod.nombre)} está agotado por el momento.",
+            )
+        if prod.controlar_stock and prod.stock_disponible is not None and prod.stock_disponible < raw_item.cantidad:
+            raise HTTPException(
+                status_code=400,
+                detail=f"De {normalize_text_for_speech(prod.nombre)} solo quedan {int_to_spanish(prod.stock_disponible, feminine=True)} porciones disponibles.",
+            )
+        mods_resolved, extra_unit = _resolve_item_modifiers(prod, [m.model_dump() for m in raw_item.modificadores])
+        unit_price = _q2(Decimal(prod.precio) + extra_unit)
+        line_sub = _q2(unit_price * raw_item.cantidad)
+        raw_sum += line_sub
+        lineas.append(
+            {
+                "producto_id": prod.id,
+                "nombre": prod.nombre,
+                "nombre_hablado": normalize_text_for_speech(prod.nombre),
+                "cantidad": raw_item.cantidad,
+                "precio_unitario": float(unit_price),
+                "precio_unitario_hablado": price_to_spanish(unit_price, include_mxn=False),
+                "subtotal": float(line_sub),
+                "subtotal_hablado": price_to_spanish(line_sub, include_mxn=False),
+                "modificadores": mods_resolved,
+            }
+        )
+
+    descuento_amt = Decimal("0.00")
+    cupon_msg: Optional[str] = None
+    cupon_codigo: Optional[str] = None
+    if body.codigo_cupon and body.codigo_cupon.strip():
+        valido, desc_calc, msg_cup, cupon_obj = evaluate_coupon(db, body.codigo_cupon, raw_sum)
+        if not valido:
+            cupon_msg = normalize_text_for_speech(msg_cup)
+        else:
+            descuento_amt = desc_calc
+            cupon_codigo = cupon_obj.codigo if cupon_obj else body.codigo_cupon.strip().upper()
+            cupon_msg = f"Cupón {cupon_codigo} aplicado con descuento de {price_to_spanish(descuento_amt, include_mxn=False)}."
+
+    net_after_discount = _q2(max(Decimal("0.00"), raw_sum - descuento_amt))
+    costo_envio_dec, envio_gratis, faltante_gratis = _compute_delivery_fee(cfg, body.tipo, net_after_discount)
+    propina_dec = _q2(Decimal(str(body.propina or 0)))
+
+    subtotal, descuento_amt, impuestos, total = _recalculate_order_totals(
+        raw_sum=raw_sum,
+        iva_incluido=False,
+        descuento=descuento_amt,
+        propina=propina_dec,
+        costo_envio=costo_envio_dec,
+    )
+
+    cambio_dec: Optional[Decimal] = None
+    cambio_hablado: Optional[str] = None
+    if body.pago_con_efectivo is not None and body.pago_con_efectivo > 0:
+        billete = _q2(Decimal(str(body.pago_con_efectivo)))
+        if billete >= total:
+            cambio_dec = _q2(billete - total)
+            cambio_hablado = f"Si pagas con {price_to_spanish(billete, include_mxn=False)}, tu cambio será de {price_to_spanish(cambio_dec, include_mxn=False)}."
+        else:
+            cambio_hablado = f"El billete de {price_to_spanish(billete, include_mxn=False)} no cubre el total de {price_to_spanish(total, include_mxn=True)}."
+
+    eta = _compute_dynamic_kitchen_eta(db, tipo=body.tipo.value)
+
+    partes = [f"Tu subtotal es de {price_to_spanish(subtotal, include_mxn=False)}"]
+    if descuento_amt > 0:
+        partes.append(f"menos {price_to_spanish(descuento_amt, include_mxn=False)} de descuento")
+    partes.append(f"más {price_to_spanish(impuestos, include_mxn=False)} de iva")
+    if costo_envio_dec > 0:
+        partes.append(f"más {price_to_spanish(costo_envio_dec, include_mxn=False)} de envío")
+    elif body.tipo == TipoOrden.domicilio and envio_gratis:
+        partes.append("con envío gratis")
+    if propina_dec > 0:
+        partes.append(f"más {price_to_spanish(propina_dec, include_mxn=False)} de propina")
+
+    resumen_hablado = f"{', '.join(partes)}, para un total de {price_to_spanish(total, include_mxn=True)}. El tiempo estimado es {eta['tiempo_estimado_hablado']}."
+    if cambio_hablado:
+        resumen_hablado = f"{resumen_hablado} {cambio_hablado}"
+
+    return {
+        "tipo": body.tipo.value,
+        "items": lineas,
+        "subtotal": float(subtotal),
+        "subtotal_hablado": price_to_spanish(subtotal, include_mxn=False),
+        "descuento": float(descuento_amt),
+        "descuento_hablado": price_to_spanish(descuento_amt, include_mxn=False) if descuento_amt > 0 else "cero pesos",
+        "codigo_cupon": cupon_codigo,
+        "mensaje_cupon": cupon_msg,
+        "impuestos": float(impuestos),
+        "impuestos_hablado": price_to_spanish(impuestos, include_mxn=False),
+        "costo_envio": float(costo_envio_dec),
+        "costo_envio_hablado": "sin costo" if costo_envio_dec <= 0 else price_to_spanish(costo_envio_dec, include_mxn=False),
+        "envio_gratis_aplicado": envio_gratis,
+        "faltante_envio_gratis_hablado": price_to_spanish(faltante_gratis, include_mxn=False) if faltante_gratis and faltante_gratis > 0 else None,
+        "propina": float(propina_dec),
+        "total": float(total),
+        "total_hablado_mxn": price_to_spanish(total, include_mxn=True),
+        "cambio_efectivo": float(cambio_dec) if cambio_dec is not None else None,
+        "cambio_hablado": cambio_hablado,
+        "tiempo_estimado_hablado": eta["tiempo_estimado_hablado"],
+        "resumen_hablado_mxn": resumen_hablado,
     }
 
 
@@ -2664,16 +3192,24 @@ async def ai_modificar_orden(
         valido, desc_calc, _, _ = evaluate_coupon(db, orden.codigo_cupon, raw_sum)
         descuento_amt = desc_calc if valido else Decimal("0.00")
 
+    cfg = _get_or_init_config(db)
+    net_after_discount = _q2(max(Decimal("0.00"), raw_sum - descuento_amt))
+    costo_envio_dec, _, _ = _compute_delivery_fee(cfg, orden.tipo, net_after_discount)
+
     subtotal, descuento_amt, impuestos, total = _recalculate_order_totals(
         raw_sum=raw_sum,
         iva_incluido=orden.iva_incluido,
         descuento=descuento_amt,
         propina=Decimal(orden.propina or 0),
+        costo_envio=costo_envio_dec,
     )
     orden.subtotal = subtotal
     orden.descuento = descuento_amt
     orden.impuestos = impuestos
+    orden.costo_envio = costo_envio_dec
     orden.total = total
+    if orden.pago_con_efectivo is not None and Decimal(orden.pago_con_efectivo) >= total:
+        orden.cambio_efectivo = _q2(Decimal(orden.pago_con_efectivo) - total)
 
     log_auditoria(
         db,
@@ -2685,7 +3221,6 @@ async def ai_modificar_orden(
         detalle=f"Modificación telefónica de {orden.folio} · Nuevo total ${float(total):.2f} MXN",
     )
 
-    cfg = _get_or_init_config(db)
     db.commit()
     db.refresh(orden)
     orden = (
@@ -2782,6 +3317,202 @@ def ai_get_reservaciones_por_telefono(telefono: str, db: Session = Depends(get_d
     }
 
 
+@app.patch("/api/ai/ordenes/{folio}/cancelar", response_model=OrdenOut)
+async def ai_cancelar_orden(
+    folio: str,
+    body: CancelarOrdenAIRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    """Herramienta Voz IA: cancela una orden telefónica SOLO si está pendiente y se valida titularidad."""
+    raw = folio.strip().upper().replace("#", "")
+    if raw.isdigit():
+        raw = f"ORD-{raw}"
+    orden = (
+        db.query(Orden)
+        .options(joinedload(Orden.detalles).joinedload(DetalleOrden.producto), joinedload(Orden.mesa))
+        .filter(func.upper(Orden.folio) == raw)
+        .first()
+    )
+    if not orden:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No encontré ninguna orden con el folio {folio_to_spanish(raw)}.",
+        )
+    if orden.estado == EstadoOrden.cancelada:
+        raise HTTPException(status_code=400, detail=f"La {folio_to_spanish(orden.folio)} ya estaba cancelada.")
+    if orden.estado == EstadoOrden.entregada:
+        raise HTTPException(status_code=400, detail=f"La {folio_to_spanish(orden.folio)} ya fue entregada y no puede cancelarse.")
+    if orden.estado != EstadoOrden.pendiente:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"La {folio_to_spanish(orden.folio)} ya está en preparación en cocina y por seguridad "
+                "solo el administrador en recepción puede autorizar la cancelación. ¿Te comunico con recepción?"
+            ),
+        )
+
+    # Verificación de seguridad: teléfono coincidente O nombre del titular
+    verified = False
+    ord_phone_key = _phone_key(orden.telefono)
+    req_phone_key = _phone_key(body.telefono)
+    if ord_phone_key and req_phone_key and (
+        ord_phone_key == req_phone_key
+        or ord_phone_key.endswith(req_phone_key[-7:])
+        or req_phone_key.endswith(ord_phone_key[-7:])
+    ):
+        verified = True
+
+    if not verified and body.cliente_nombre and body.cliente_nombre.strip():
+        rn = _norm(body.cliente_nombre)
+        on = _norm(orden.cliente_nombre)
+        if rn and on and (rn in on or on in rn or SequenceMatcher(None, rn, on).ratio() >= 0.72):
+            verified = True
+
+    if not verified:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Por seguridad, para cancelar esta orden necesito confirmar el nombre del titular "
+                "o que llames desde el teléfono registrado en el pedido. Si gustas te comunico con recepción."
+            ),
+        )
+
+    orden.estado = EstadoOrden.cancelada
+    orden.cancelado_por = "Cliente vía RestoVoice AI"
+    orden.motivo_cancelacion = body.motivo.strip() if body.motivo else "Cancelada por el cliente vía telefónica"
+    touched_products = restore_stock_for_order(orden)
+
+    log_auditoria(
+        db,
+        empleado_nombre="RestoVoice AI",
+        empleado_rol="ia",
+        accion="cancelar_orden_ia",
+        entidad="orden",
+        referencia_id=orden.folio,
+        detalle=f"Cancelación telefónica verificada de {orden.folio} · {orden.motivo_cancelacion}",
+    )
+
+    cfg = _get_or_init_config(db)
+    db.commit()
+    db.refresh(orden)
+    out = _serialize_orden(orden, base_url=cfg.public_base_url)
+
+    if orden.telefono:
+        background_tasks.add_task(
+            _bg_send_order_status_update,
+            folio=orden.folio,
+            cliente_nombre=orden.cliente_nombre,
+            telefono=orden.telefono,
+            estado="cancelada",
+            tipo=orden.tipo.value,
+            restaurante=cfg.nombre_restaurante,
+            motivo=orden.motivo_cancelacion,
+            tracking_url=out.tracking_url,
+        )
+
+    await ws_manager.broadcast("orden_actualizada", out.model_dump(mode="json"))
+    await ws_manager.broadcast_tracking(orden.folio, serialize_public_tracking(orden, cfg))
+    for tp in touched_products:
+        await ws_manager.broadcast("producto_actualizado", ProductoOut.model_validate(tp).model_dump(mode="json"))
+    await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+    return out
+
+
+@app.patch("/api/ai/reservaciones/{reservacion_id}/reagendar", response_model=ReservacionOut)
+async def ai_reagendar_reservacion(
+    reservacion_id: int,
+    body: ReagendarReservacionAIRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    """Herramienta Voz IA: reagenda fecha/hora/personas de una reservación activa en un solo paso."""
+    res = db.query(Reservacion).options(joinedload(Reservacion.mesa)).filter(Reservacion.id == reservacion_id).first()
+    if not res:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No encontré la reservación número {int_to_spanish(reservacion_id)}.",
+        )
+    if res.estado == EstadoReservacion.cancelada:
+        raise HTTPException(
+            status_code=400,
+            detail="Esa reservación ya fue cancelada; con gusto te creo una nueva.",
+        )
+
+    new_personas = body.personas if body.personas is not None else res.personas
+    old_mesa = res.mesa
+    new_mesa = old_mesa
+    mesas_to_emit: list[Mesa] = []
+
+    # Si cambió el número de personas y la mesa actual no alcanza, buscar mesa óptima
+    if not old_mesa or old_mesa.capacidad < new_personas:
+        candidate = _select_optimal_table(db, new_personas)
+        if not candidate:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Lo siento, por el momento no tenemos mesa disponible para {int_to_spanish(new_personas)} personas en ese horario.",
+            )
+        if old_mesa and old_mesa.id != candidate.id and old_mesa.estado == EstadoMesa.reservada:
+            other_confirmed = (
+                db.query(Reservacion)
+                .filter(
+                    Reservacion.mesa_id == old_mesa.id,
+                    Reservacion.id != res.id,
+                    Reservacion.estado == EstadoReservacion.confirmada,
+                )
+                .count()
+            )
+            if other_confirmed == 0:
+                old_mesa.estado = EstadoMesa.libre
+                mesas_to_emit.append(old_mesa)
+        candidate.estado = EstadoMesa.reservada
+        res.mesa_id = candidate.id
+        new_mesa = candidate
+        mesas_to_emit.append(candidate)
+
+    res.fecha_hora = body.fecha_hora
+    res.personas = new_personas
+    if body.notas is not None:
+        res.notas = body.notas.strip() or res.notas
+    res.recordatorio_enviado = False
+    res.recordatorio_enviado_at = None
+    res.whatsapp_enviado = True
+
+    log_auditoria(
+        db,
+        empleado_nombre="RestoVoice AI",
+        empleado_rol="ia",
+        accion="reagendar_reservacion",
+        entidad="reservacion",
+        referencia_id=f"RES-{res.id}",
+        detalle=f"Reservación RES-{res.id} reagendada para {res.fecha_hora.strftime('%d/%m/%Y %H:%M')} ({res.personas} personas)",
+    )
+
+    db.commit()
+    db.refresh(res)
+    res = db.query(Reservacion).options(joinedload(Reservacion.mesa)).filter(Reservacion.id == res.id).first()
+    assert res is not None
+
+    cfg = _get_or_init_config(db)
+    background_tasks.add_task(
+        _bg_send_reservation_confirmation,
+        referencia_id=f"RES-{res.id}",
+        cliente_nombre=res.cliente_nombre,
+        telefono=res.telefono,
+        fecha_hora_legible=res.fecha_hora.strftime("%d/%m/%Y %H:%M"),
+        personas=res.personas,
+        mesa_numero=new_mesa.numero if new_mesa else None,
+        restaurante=cfg.nombre_restaurante,
+    )
+
+    out = _serialize_reservacion(res)
+    await ws_manager.broadcast("reservacion_actualizada", out.model_dump(mode="json"))
+    for m in mesas_to_emit:
+        await ws_manager.broadcast("mesa_actualizada", _serialize_mesa(db, m).model_dump(mode="json"))
+    await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+    return out
+
+
 @app.patch("/api/ai/reservaciones/{reservacion_id}/cancelar", response_model=ReservacionOut)
 async def ai_cancelar_reservacion(
     reservacion_id: int,
@@ -2865,6 +3596,18 @@ async def ai_create_orden(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ):
+    cfg = _get_or_init_config(db)
+    status_horario = get_local_restaurant_status(cfg.horarios_por_dia or {}, cfg.zona_horaria or "America/Hermosillo")
+    if not status_horario["abierto_ahora"] and not cfg.aceptar_pedidos_fuera_horario:
+        prox = status_horario["proxima_apertura_hablada"] or "en nuestro siguiente horario de servicio"
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Por el momento nuestra cocina se encuentra cerrada. Abrimos {prox}. "
+                "Con mucho gusto puedo responder dudas del menú o agendarte una reservación."
+            ),
+        )
+
     await _validate_anti_spam_ai_order(
         db,
         telefono=body.telefono,
@@ -2885,6 +3628,8 @@ async def ai_create_orden(
         items=[i.model_dump() for i in body.items],
         propina=body.propina,
         codigo_cupon=body.codigo_cupon,
+        pago_con_efectivo=body.pago_con_efectivo,
+        notas_generales=body.notas_generales,
         empleado_nombre="RestoVoice AI",
         empleado_rol="ia",
     )
@@ -3181,10 +3926,11 @@ async def ai_simular_llamada(
     hora_actual = datetime.now().strftime("%H:%M")
     cfg = _get_or_init_config(db)
 
+    status_horario = get_local_restaurant_status(cfg.horarios_por_dia or {}, cfg.zona_horaria or "America/Hermosillo")
     transcripcion: list[dict[str, Any]] = [
         {
             "rol": "ia",
-            "texto": f"Gracias por llamar a {cfg.nombre_restaurante}, te atiende nuestro asistente de voz IA. ¿En qué te ayudo hoy?",
+            "texto": f"{status_horario['saludo_dinamico']}, gracias por llamar a {cfg.nombre_restaurante}, te atiende nuestro asistente de voz IA. ¿En qué te ayudo hoy?",
             "hora": hora_actual,
         },
         {"rol": "cliente", "texto": prompt, "hora": hora_actual},
@@ -3194,6 +3940,16 @@ async def ai_simular_llamada(
     if not escenario or escenario == "libre":
         if any(k in p_norm for k in ["humano", "persona", "gerente", "recepcion", "encargado", "queja", "evento privado", "pasame con"]):
             escenario = "transferir_humano"
+        elif any(k in p_norm for k in ["cuanto tarda", "tiempo de espera", "cuanto demora", "cuantos minutos", "estan abiertos", "abierto"]):
+            escenario = "tiempo_espera"
+        elif any(k in p_norm for k in ["cotiza", "cotizar", "cuanto seria", "cuanto me saldria", "cuanto cuesta todo"]):
+            escenario = "cotizar_orden"
+        elif any(k in p_norm for k in ["vegetariano", "sin mariscos", "alergia", "picante", "menos de", "para ninos", "economico"]):
+            escenario = "buscar_menu"
+        elif any(k in p_norm for k in ["reagendar", "cambiar la hora de mi reserva", "mover mi reserva", "cambiar mi reservacion"]):
+            escenario = "reagendar_reservacion"
+        elif any(k in p_norm for k in ["cancelar", "cancela"]) and any(k in p_norm for k in ["orden", "pedido", "ord"]):
+            escenario = "cancelar_orden"
         elif any(k in p_norm for k in ["modificar", "agregale", "agrega a mi orden", "cambiar mi pedido", "quitar de mi orden"]):
             escenario = "modificar_orden"
         elif any(k in p_norm for k in ["repetir", "lo mismo de siempre", "ultimo pedido", "cliente frecuente"]):
@@ -3212,6 +3968,215 @@ async def ai_simular_llamada(
             escenario = "consultar_menu"
         else:
             escenario = "pedido_pickup"
+
+    # --- ESCENARIO 00A: TIEMPO DE ESPERA DINÁMICO ---
+    if escenario == "tiempo_espera":
+        modal = "domicilio" if "domicilio" in p_norm or "envio" in p_norm else "recoger"
+        eta = ai_get_tiempo_espera(tipo=modal, db=db)
+        herramientas = ["consultar_tiempo_espera"]
+        transcripcion.append(
+            {
+                "rol": "tool",
+                "tool_name": "consultar_tiempo_espera",
+                "texto": f"GET /api/ai/tiempo-espera?tipo={modal} → Carga {eta['carga_cocina']} ({eta['ordenes_en_cola']} comandas) · {eta['tiempo_estimado_hablado']}.",
+                "tool_result": eta,
+                "hora": hora_actual,
+            }
+        )
+        respuesta_ia = eta["mensaje_hablado"]
+        transcripcion.append({"rol": "ia", "texto": respuesta_ia, "hora": hora_actual})
+        ll = RegistroLlamada(
+            telefono=body.telefono,
+            duracion_segundos=24,
+            intencion="Tiempo de Espera KDS",
+            herramientas_usadas=herramientas,
+            resumen_llamada=respuesta_ia,
+            sentimiento="positivo",
+            transcripcion=transcripcion,
+        )
+        db.add(ll)
+        db.commit()
+        db.refresh(ll)
+        ll_out = RegistroLlamadaOut.model_validate(ll)
+        await ws_manager.broadcast("nueva_llamada", ll_out.model_dump(mode="json"))
+        await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+        return SimularLlamadaResponse(
+            ok=True,
+            intencion=ll.intencion,
+            herramientas_usadas=herramientas,
+            referencia_id=None,
+            resumen_accion=respuesta_ia,
+            llamada=ll_out,
+            datos_creados=eta,
+        )
+
+    # --- ESCENARIO 00B: BÚSQUEDA INTELIGENTE EN MENÚ ---
+    if escenario == "buscar_menu":
+        m_max = re.search(r"menos de\s*(\d+)", p_norm)
+        p_max = float(m_max.group(1)) if m_max else None
+        excl = "mariscos" if "sin marisco" in p_norm or "alergia" in p_norm else None
+        found = ai_buscar_en_menu(consulta=prompt, precio_maximo=p_max, categoria=None, excluir_ingrediente=excl, db=db)
+        herramientas = ["buscar_en_menu"]
+        transcripcion.append(
+            {
+                "rol": "tool",
+                "tool_name": "buscar_en_menu",
+                "texto": f"GET /api/ai/menu/buscar → {found['total_coincidencias']} opciones compatibles encontradas.",
+                "tool_result": found,
+                "hora": hora_actual,
+            }
+        )
+        respuesta_ia = found["resumen_hablado"]
+        transcripcion.append({"rol": "ia", "texto": respuesta_ia, "hora": hora_actual})
+        ll = RegistroLlamada(
+            telefono=body.telefono,
+            duracion_segundos=32,
+            intencion="Búsqueda Menú / Alergias",
+            herramientas_usadas=herramientas,
+            resumen_llamada=respuesta_ia,
+            sentimiento="positivo",
+            transcripcion=transcripcion,
+        )
+        db.add(ll)
+        db.commit()
+        db.refresh(ll)
+        ll_out = RegistroLlamadaOut.model_validate(ll)
+        await ws_manager.broadcast("nueva_llamada", ll_out.model_dump(mode="json"))
+        await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+        return SimularLlamadaResponse(
+            ok=True,
+            intencion=ll.intencion,
+            herramientas_usadas=herramientas,
+            referencia_id=None,
+            resumen_accion=respuesta_ia,
+            llamada=ll_out,
+            datos_creados=found,
+        )
+
+    # --- ESCENARIO 00C: COTIZACIÓN PREVIA DE PEDIDO ---
+    if escenario == "cotizar_orden":
+        items_q = _extract_order_items(prompt)
+        if not items_q:
+            items_q = [{"nombre_producto": "Hamburguesa Brasa Clásica", "cantidad": 2}]
+        tipo_q = TipoOrden.domicilio if any(k in p_norm for k in ["domicilio", "envio", "casa"]) else TipoOrden.recoger
+        m_cup = re.search(r"\b(BIENVENIDO10|RESTO50|VIP15)\b", prompt.upper())
+        m_bil = re.search(r"(?:billete de|pago con)\s*\$?\s*(\d{2,4})", p_norm)
+        cot = ai_cotizar_orden(
+            CotizarOrdenAIRequest(
+                tipo=tipo_q,
+                codigo_cupon=m_cup.group(1) if m_cup else None,
+                pago_con_efectivo=float(m_bil.group(1)) if m_bil else None,
+                items=items_q,
+            ),
+            db,
+        )
+        herramientas = ["cotizar_orden"]
+        transcripcion.append(
+            {
+                "rol": "tool",
+                "tool_name": "cotizar_orden",
+                "texto": f"POST /api/ai/cotizar-orden → Total cotizado: {cot['total_hablado_mxn']}.",
+                "tool_result": cot,
+                "hora": hora_actual,
+            }
+        )
+        respuesta_ia = f"{cot['resumen_hablado_mxn']} ¿Deseas que confirme tu pedido?"
+        transcripcion.append({"rol": "ia", "texto": respuesta_ia, "hora": hora_actual})
+        ll = RegistroLlamada(
+            telefono=body.telefono,
+            duracion_segundos=36,
+            intencion="Cotización Previa IA",
+            herramientas_usadas=herramientas,
+            resumen_llamada=respuesta_ia,
+            sentimiento="positivo",
+            transcripcion=transcripcion,
+        )
+        db.add(ll)
+        db.commit()
+        db.refresh(ll)
+        ll_out = RegistroLlamadaOut.model_validate(ll)
+        await ws_manager.broadcast("nueva_llamada", ll_out.model_dump(mode="json"))
+        await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+        return SimularLlamadaResponse(
+            ok=True,
+            intencion=ll.intencion,
+            herramientas_usadas=herramientas,
+            referencia_id=None,
+            resumen_accion=respuesta_ia,
+            llamada=ll_out,
+            datos_creados=cot,
+        )
+
+    # --- ESCENARIO 00D: CANCELAR ORDEN PENDIENTE POR LLAMADA ---
+    if escenario == "cancelar_orden":
+        m_folio = re.search(r"(?:ord[-\s#]*|folio\s*#?)(\d{2,5})", p_norm)
+        target_folio = f"ORD-{m_folio.group(1)}" if m_folio else None
+        if not target_folio:
+            pend = (
+                db.query(Orden)
+                .filter(Orden.estado == EstadoOrden.pendiente)
+                .order_by(desc(Orden.created_at))
+                .first()
+            )
+            target_folio = pend.folio if pend else "ORD-102"
+        herramientas = ["cancelar_orden"]
+        try:
+            canceled_ord = await ai_cancelar_orden(
+                target_folio,
+                CancelarOrdenAIRequest(telefono=body.telefono, motivo="Cancelada desde simulador telefónico"),
+                background_tasks,
+                db,
+            )
+            transcripcion.append(
+                {
+                    "rol": "tool",
+                    "tool_name": "cancelar_orden",
+                    "texto": f"PATCH /api/ai/ordenes/{canceled_ord.folio}/cancelar → Cancelada con stock restaurado.",
+                    "tool_result": canceled_ord.model_dump(mode="json"),
+                    "hora": hora_actual,
+                }
+            )
+            respuesta_ia = f"Listo, tu {folio_to_spanish(canceled_ord.folio)} fue cancelada correctamente y te envié confirmación por mensaje."
+            ok_flag = True
+            datos_c = canceled_ord.model_dump(mode="json")
+        except HTTPException as exc:
+            transcripcion.append(
+                {
+                    "rol": "tool",
+                    "tool_name": "cancelar_orden",
+                    "texto": f"PATCH /api/ai/ordenes/{target_folio}/cancelar → {exc.detail}",
+                    "hora": hora_actual,
+                }
+            )
+            respuesta_ia = normalize_text_for_speech(str(exc.detail))
+            ok_flag = False
+            datos_c = None
+        transcripcion.append({"rol": "ia", "texto": respuesta_ia, "hora": hora_actual})
+        ll = RegistroLlamada(
+            telefono=body.telefono,
+            duracion_segundos=30,
+            intencion="Cancelar Pedido IA",
+            herramientas_usadas=herramientas,
+            referencia_id=target_folio,
+            resumen_llamada=respuesta_ia,
+            sentimiento="neutral",
+            transcripcion=transcripcion,
+        )
+        db.add(ll)
+        db.commit()
+        db.refresh(ll)
+        ll_out = RegistroLlamadaOut.model_validate(ll)
+        await ws_manager.broadcast("nueva_llamada", ll_out.model_dump(mode="json"))
+        await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+        return SimularLlamadaResponse(
+            ok=ok_flag,
+            intencion=ll.intencion,
+            herramientas_usadas=herramientas,
+            referencia_id=target_folio,
+            resumen_accion=respuesta_ia,
+            llamada=ll_out,
+            datos_creados=datos_c,
+        )
 
     # --- ESCENARIO 0A: MEMORIA DE CLIENTE RECURRENTE ---
     if escenario == "cliente_recurrente":
@@ -3939,16 +4904,26 @@ def _convert_vapi_messages(raw_messages: list[dict[str, Any]]) -> tuple[list[dic
 def _infer_vapi_intent(tools_used: list[str], fallback: str = "Llamada Telefónica IA") -> str:
     if "transferir_humano" in tools_used:
         return "Transferencia a Humano"
+    if "cancelar_orden" in tools_used:
+        return "Cancelar Pedido IA"
     if "modificar_orden" in tools_used:
         return "Modificar Pedido IA"
     if "crear_orden" in tools_used:
         return "Pedido Telefónico IA"
+    if "cotizar_orden" in tools_used:
+        return "Cotización Previa IA"
+    if "reagendar_reservacion" in tools_used:
+        return "Reagendar Reservación"
     if "cancelar_reservacion" in tools_used:
         return "Cancelación Reservación"
     if "crear_reservacion" in tools_used:
         return "Reservación"
     if "consultar_estado_orden" in tools_used:
         return "Consulta Estado Orden"
+    if "consultar_tiempo_espera" in tools_used:
+        return "Tiempo de Espera KDS"
+    if "buscar_en_menu" in tools_used:
+        return "Búsqueda Menú / Alergias"
     if "consultar_historial_cliente" in tools_used:
         return "Cliente Recurrente IA"
     if "consultar_info_restaurante" in tools_used:
@@ -3958,13 +4933,128 @@ def _infer_vapi_intent(tools_used: list[str], fallback: str = "Llamada Telefóni
     return fallback
 
 
+def _build_vapi_spoken_enrichment(tool_name: str, data: Any, db: Session, cfg: ConfiguracionRestaurante) -> Any:
+    """
+    Blindaje de pronunciación en español de México para respuestas de herramientas Vapi.ai.
+    Garantiza que precios unitarios usen 'pesos', totales finales 'pesos mexicanos' y nunca
+    queden símbolos '$', 'MXN', 'ORD-', '300g' ni dígitos crudos en la guía hablada.
+    """
+    if not isinstance(data, dict):
+        return data
+
+    out = dict(data)
+    if tool_name in ("crear_orden", "modificar_orden", "cancelar_orden"):
+        folio_hab = folio_to_spanish(out.get("folio"))
+        total_hab = price_to_spanish(out.get("total", 0), include_mxn=True)
+        sub_hab = price_to_spanish(out.get("subtotal", 0), include_mxn=False)
+        iva_hab = price_to_spanish(out.get("impuestos", 0), include_mxn=False)
+        envio_val = float(out.get("costo_envio") or 0)
+        desc_val = float(out.get("descuento") or 0)
+        cambio_val = out.get("cambio_efectivo")
+        pago_ef_val = out.get("pago_con_efectivo")
+
+        out["folio_hablado"] = folio_hab
+        out["subtotal_hablado"] = sub_hab
+        out["impuestos_hablado"] = iva_hab
+        out["total_hablado_mxn"] = total_hab
+        if envio_val > 0:
+            out["costo_envio_hablado"] = price_to_spanish(envio_val, include_mxn=False)
+        if desc_val > 0:
+            out["descuento_hablado"] = price_to_spanish(desc_val, include_mxn=False)
+        if cambio_val is not None and pago_ef_val is not None:
+            out["cambio_hablado"] = (
+                f"Registrado billete de {price_to_spanish(pago_ef_val, include_mxn=False)}, "
+                f"se enviará cambio de {price_to_spanish(cambio_val, include_mxn=False)}."
+            )
+
+        eta = _compute_dynamic_kitchen_eta(db, tipo=str(out.get("tipo") or "recoger"))
+        out["tiempo_estimado_hablado"] = eta["tiempo_estimado_hablado"]
+
+        if tool_name == "cancelar_orden":
+            out["guia_voz_espanol"] = (
+                f"Tu {folio_hab} quedó cancelada correctamente y te enviamos confirmación por mensaje."
+            )
+        elif tool_name == "modificar_orden":
+            out["guia_voz_espanol"] = (
+                f"Actualicé tu {folio_hab}. Tu nuevo total es de {total_hab} y te enviamos actualización por mensaje."
+            )
+        else:
+            extra_cambio = f" {out['cambio_hablado']}" if out.get("cambio_hablado") else ""
+            out["guia_voz_espanol"] = (
+                f"Listo, registré tu {folio_hab} con un total de {total_hab}, "
+                f"tiempo estimado {eta['tiempo_estimado_hablado']}. "
+                f"Te llegará un mensaje con tu enlace de seguimiento en vivo.{extra_cambio}"
+            )
+    elif tool_name == "consultar_estado_orden":
+        folio_hab = folio_to_spanish(out.get("folio"))
+        total_hab = price_to_spanish(out.get("total_mxn", 0), include_mxn=True)
+        mins_hab = int_to_spanish(int(out.get("minutos_transcurridos") or 1))
+        out["folio_hablado"] = folio_hab
+        out["total_hablado_mxn"] = total_hab
+        out["guia_voz_espanol"] = (
+            f"Tu {folio_hab} se encuentra {out.get('estado_descripcion', 'en proceso')}, "
+            f"lleva {mins_hab} minutos en sistema y el total es de {total_hab}."
+        )
+    elif tool_name == "validar_cupon":
+        out["mensaje_hablado"] = normalize_text_for_speech(out.get("mensaje"))
+        if out.get("valido"):
+            out["descuento_hablado"] = price_to_spanish(out.get("descuento", 0), include_mxn=False)
+    elif tool_name in ("crear_reservacion", "reagendar_reservacion", "cancelar_reservacion"):
+        mesa_num = out.get("mesa_numero")
+        mesa_hab = f"mesa {int_to_spanish(int(mesa_num))}" if mesa_num else "mesa asignada"
+        pers_hab = int_to_spanish(int(out.get("personas") or 2))
+        hora_hab = ""
+        try:
+            fh = datetime.fromisoformat(str(out.get("fecha_hora") or "").replace("Z", "+00:00"))
+            hora_hab = time_to_spanish(fh.hour, fh.minute)
+        except Exception:
+            pass
+        out["mesa_hablada"] = mesa_hab
+        out["personas_hablado"] = f"{pers_hab} personas"
+        if hora_hab:
+            out["hora_hablada"] = hora_hab
+        if tool_name == "reagendar_reservacion":
+            out["guia_voz_espanol"] = (
+                f"Listo, reagendé tu reservación para {pers_hab} personas"
+                + (f" a las {hora_hab}" if hora_hab else "")
+                + f" en la {mesa_hab}. Te envié confirmación actualizada por mensaje."
+            )
+        elif tool_name == "cancelar_reservacion":
+            out["guia_voz_espanol"] = "Tu reservación quedó cancelada y la mesa fue liberada. Te envié confirmación por mensaje."
+        else:
+            out["guia_voz_espanol"] = (
+                f"Quedó confirmada tu reservación para {pers_hab} personas"
+                + (f" a las {hora_hab}" if hora_hab else "")
+                + f" en la {mesa_hab}. Recibirás confirmación por mensaje y recordatorio una hora antes."
+            )
+    elif tool_name == "consultar_disponibilidad":
+        mr = out.get("mesa_recomendada")
+        if mr:
+            out["guia_voz_espanol"] = (
+                f"Sí tenemos disponibilidad en la mesa {int_to_spanish(int(mr['numero']))} "
+                f"en zona {mr.get('zona', 'salón')} para {int_to_spanish(int(out.get('personas') or 2))} personas."
+            )
+        else:
+            out["guia_voz_espanol"] = "Por el momento no tenemos mesa libre para ese número de personas, pero puedo ofrecerte otro horario o comunicarte con recepción."
+    elif tool_name == "transferir_humano":
+        out["telefono_recepcion_hablado"] = phone_to_spanish(out.get("telefono_recepcion"))
+        out["guia_voz_espanol"] = (
+            f"Con mucho gusto, te comunico enseguida con recepción de {cfg.nombre_restaurante}."
+        )
+    elif tool_name == "consultar_historial_cliente":
+        if out.get("es_recurrente") and out.get("saludo_sugerido"):
+            out["saludo_sugerido"] = normalize_text_for_speech(out["saludo_sugerido"])
+            out["resumen_ultimo_pedido"] = normalize_text_for_speech(out.get("resumen_ultimo_pedido"))
+    return out
+
+
 @app.post("/api/ai/vapi-webhook")
 async def vapi_unified_webhook(
     payload: dict[str, Any],
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ):
-    """Recibe `tool-calls` y `end-of-call-report` nativos de Vapi.ai."""
+    """Recibe `assistant-request`, `tool-calls` (17 tools) y `end-of-call-report` enriquecido de Vapi.ai."""
     import json as _json
 
     message = payload.get("message", payload)
@@ -3976,8 +5066,31 @@ async def vapi_unified_webhook(
     )
     artifact = message.get("artifact") or {}
     live_transcript, live_tools = _convert_vapi_messages(artifact.get("messages") or [])
+    cfg = _get_or_init_config(db)
 
-    # --- A) REPORTE FINAL DE LLAMADA (guarda conversación completa y duración exacta) ---
+    # --- 0) ASSISTANT-REQUEST (saludo dinámico según hora local de México) ---
+    if msg_type == "assistant-request":
+        st = get_local_restaurant_status(cfg.horarios_por_dia or {}, cfg.zona_horaria or "America/Hermosillo")
+        first_msg = f"{st['saludo_dinamico']}, gracias por llamar a {cfg.nombre_restaurante}, ¿en qué te puedo ayudar hoy?"
+        if not st["abierto_ahora"] and not cfg.aceptar_pedidos_fuera_horario:
+            prox = st["proxima_apertura_hablada"] or "en nuestro próximo horario"
+            first_msg = (
+                f"{st['saludo_dinamico']}, gracias por llamar a {cfg.nombre_restaurante}. "
+                f"Por el momento la cocina está cerrada y abrimos {prox}, pero con gusto te ayudo con información o una reservación."
+            )
+        return {
+            "assistantOverrides": {
+                "firstMessage": first_msg,
+                "variableValues": {
+                    "saludo_dinamico": st["saludo_dinamico"],
+                    "abierto_ahora": "sí" if st["abierto_ahora"] else "no",
+                    "hora_local_hablada": st["hora_local_hablada"],
+                    "horario_hoy_hablado": st["horario_hoy_hablado"],
+                },
+            }
+        }
+
+    # --- A) REPORTE FINAL DE LLAMADA (guarda conversación, resumen, sentimiento y grabación) ---
     if msg_type == "end-of-call-report":
         dur = int(
             round(
@@ -3994,6 +5107,33 @@ async def vapi_unified_webhook(
             live_transcript = [
                 {"rol": "ia", "texto": str(message.get("transcript")), "hora": datetime.now().strftime("%H:%M")}
             ]
+
+        analysis = message.get("analysis") or {}
+        structured = analysis.get("structuredData") or {}
+        resumen_auto = str(analysis.get("summary") or message.get("summary") or "").strip() or None
+        raw_sent = str(
+            structured.get("sentimiento")
+            or structured.get("sentiment")
+            or analysis.get("successEvaluation")
+            or ""
+        ).strip().lower()
+        sentimiento_norm: Optional[str] = None
+        if any(k in raw_sent for k in ("positiv", "satisfech", "true", "exitos", "buen")):
+            sentimiento_norm = "positivo"
+        elif any(k in raw_sent for k in ("negativ", "molest", "frustrad", "queja", "false", "mal")):
+            sentimiento_norm = "negativo"
+        elif raw_sent:
+            sentimiento_norm = "neutral"
+
+        recording_url = (
+            artifact.get("recordingUrl")
+            or artifact.get("stereoRecordingUrl")
+            or message.get("recordingUrl")
+            or message.get("stereoRecordingUrl")
+            or (artifact.get("recording") or {}).get("mono", {}).get("combinedUrl")
+            or None
+        )
+        ended_reason = str(message.get("endedReason") or "").strip() or None
 
         # Buscar si ya se creó un RegistroLlamada en los últimos 10 min durante esta misma llamada
         cutoff = datetime.now(timezone.utc) - timedelta(minutes=10)
@@ -4013,7 +5153,8 @@ async def vapi_unified_webhook(
                 existing_call = rc
                 break
             # Si la orden se creó con teléfono dictado distinto al caller ID, empatar por la llamada más reciente con transcripción vacía
-            if not rc.transcripcion and rc.created_at >= datetime.now(timezone.utc) - timedelta(minutes=5):
+            rc_created = rc.created_at.replace(tzinfo=timezone.utc) if rc.created_at.tzinfo is None else rc.created_at
+            if not rc.transcripcion and rc_created >= datetime.now(timezone.utc) - timedelta(minutes=5):
                 existing_call = rc
                 break
 
@@ -4023,6 +5164,14 @@ async def vapi_unified_webhook(
                 existing_call.transcripcion = live_transcript
             merged_tools = list(dict.fromkeys([*(existing_call.herramientas_usadas or []), *live_tools]))
             existing_call.herramientas_usadas = merged_tools
+            if resumen_auto:
+                existing_call.resumen_llamada = resumen_auto
+            if sentimiento_norm:
+                existing_call.sentimiento = sentimiento_norm
+            if recording_url:
+                existing_call.grabacion_url = str(recording_url)
+            if ended_reason:
+                existing_call.motivo_fin = ended_reason
             db.commit()
             db.refresh(existing_call)
             ll_out = RegistroLlamadaOut.model_validate(existing_call)
@@ -4035,6 +5184,10 @@ async def vapi_unified_webhook(
                 referencia_id=None,
                 whatsapp_enviado=False,
                 escalada_humano=("transferir_humano" in live_tools),
+                resumen_llamada=resumen_auto,
+                sentimiento=sentimiento_norm,
+                grabacion_url=str(recording_url) if recording_url else None,
+                motivo_fin=ended_reason,
                 transcripcion=live_transcript,
             )
             db.add(ll)
@@ -4046,7 +5199,7 @@ async def vapi_unified_webhook(
         await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
         return {"ok": True, "llamada_id": ll_out.id}
 
-    # --- B) TOOL CALLS EN VIVO ---
+    # --- B) TOOL CALLS EN VIVO (17 HERRAMIENTAS CON BLINDAJE DE PRONUNCIACIÓN MXN) ---
     tool_calls = (
         message.get("toolCallList")
         or message.get("toolCalls")
@@ -4074,8 +5227,18 @@ async def vapi_unified_webhook(
                 res_data: Any = ai_get_info_restaurante(db)
             elif name == "consultar_menu":
                 res_data = ai_get_menu(db)
+            elif name == "buscar_en_menu":
+                res_data = ai_buscar_en_menu(
+                    consulta=args.get("consulta"),
+                    precio_maximo=float(args["precio_maximo"]) if args.get("precio_maximo") is not None else None,
+                    categoria=args.get("categoria"),
+                    excluir_ingrediente=args.get("excluir_ingrediente"),
+                    db=db,
+                )
             elif name == "consultar_historial_cliente":
                 res_data = ai_get_cliente_historial(str(args.get("telefono") or caller_phone), db)
+            elif name == "consultar_tiempo_espera":
+                res_data = ai_get_tiempo_espera(tipo=str(args.get("tipo") or "recoger"), db=db)
             elif name == "validar_cupon":
                 res_data = ai_validar_cupon(
                     ValidarCuponRequest(
@@ -4084,6 +5247,17 @@ async def vapi_unified_webhook(
                     ),
                     db,
                 ).model_dump(mode="json")
+            elif name == "cotizar_orden":
+                res_data = ai_cotizar_orden(
+                    CotizarOrdenAIRequest(
+                        tipo=TipoOrden(str(args.get("tipo") or "recoger")),
+                        codigo_cupon=args.get("codigo_cupon"),
+                        propina=float(args.get("propina") or 0),
+                        pago_con_efectivo=float(args["pago_con_efectivo"]) if args.get("pago_con_efectivo") is not None else None,
+                        items=args.get("items") or [],
+                    ),
+                    db,
+                )
             elif name == "consultar_disponibilidad":
                 res_data = ai_check_disponibilidad(
                     fecha_hora=str(args.get("fecha_hora") or datetime.now(timezone.utc).isoformat()),
@@ -4105,6 +5279,17 @@ async def vapi_unified_webhook(
                 res_data = (await ai_create_reservacion(req, background_tasks, db)).model_dump(mode="json")
             elif name == "consultar_reservacion":
                 res_data = ai_get_reservaciones_por_telefono(str(args.get("telefono") or caller_phone), db)
+            elif name == "reagendar_reservacion":
+                req_reag = ReagendarReservacionAIRequest(
+                    fecha_hora=datetime.fromisoformat(
+                        str(args.get("fecha_hora") or (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()).replace("Z", "+00:00")
+                    ),
+                    personas=int(args["personas"]) if args.get("personas") is not None else None,
+                    notas=args.get("notas"),
+                )
+                res_data = (
+                    await ai_reagendar_reservacion(int(args["reservacion_id"]), req_reag, background_tasks, db)
+                ).model_dump(mode="json")
             elif name == "cancelar_reservacion":
                 res_data = (await ai_cancelar_reservacion(int(args["reservacion_id"]), background_tasks, db)).model_dump(mode="json")
             elif name == "crear_orden":
@@ -4118,6 +5303,8 @@ async def vapi_unified_webhook(
                     metodo_pago=mp_enum,
                     codigo_cupon=args.get("codigo_cupon"),
                     propina=float(args.get("propina") or 0),
+                    pago_con_efectivo=float(args["pago_con_efectivo"]) if args.get("pago_con_efectivo") is not None else None,
+                    notas_generales=args.get("notas_generales"),
                     items=args.get("items") or [],
                     registrar_llamada=True,
                     transcripcion=live_transcript or None,
@@ -4131,6 +5318,13 @@ async def vapi_unified_webhook(
                     codigo_cupon=args.get("codigo_cupon"),
                 )
                 res_data = (await ai_modificar_orden(str(args.get("folio") or ""), req_mod, background_tasks, db)).model_dump(mode="json")
+            elif name == "cancelar_orden":
+                req_can = CancelarOrdenAIRequest(
+                    telefono=str(args.get("telefono") or caller_phone),
+                    cliente_nombre=args.get("cliente_nombre"),
+                    motivo=str(args.get("motivo") or "Cancelada por el cliente vía telefónica"),
+                )
+                res_data = (await ai_cancelar_orden(str(args.get("folio") or ""), req_can, background_tasks, db)).model_dump(mode="json")
             elif name == "consultar_estado_orden":
                 res_data = ai_get_orden_status(str(args.get("folio_o_telefono") or caller_phone), db)
             elif name == "transferir_humano":
@@ -4145,11 +5339,14 @@ async def vapi_unified_webhook(
             else:
                 res_data = {"error": f"Herramienta desconocida: {name}"}
 
+            res_data = _build_vapi_spoken_enrichment(name, res_data, db, cfg)
             results.append({"toolCallId": tc_id, "result": _json.dumps(res_data, ensure_ascii=False)})
         except HTTPException as exc:
-            results.append({"toolCallId": tc_id, "result": _json.dumps({"error": exc.detail}, ensure_ascii=False)})
+            err_spoken = normalize_text_for_speech(str(exc.detail))
+            results.append({"toolCallId": tc_id, "result": _json.dumps({"error": err_spoken}, ensure_ascii=False)})
         except Exception as exc:
-            results.append({"toolCallId": tc_id, "result": _json.dumps({"error": str(exc)}, ensure_ascii=False)})
+            err_spoken = normalize_text_for_speech(str(exc))
+            results.append({"toolCallId": tc_id, "result": _json.dumps({"error": err_spoken}, ensure_ascii=False)})
 
     return {"results": results}
 

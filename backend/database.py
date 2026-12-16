@@ -53,6 +53,10 @@ def _apply_safe_migrations() -> None:
         "configuracion_restaurante": [
             ("sugerencias_upsell", f"{json_type} NOT NULL DEFAULT '[]'"),
             ("public_base_url", "VARCHAR(255) NOT NULL DEFAULT 'https://restovoice-ai-pos.onrender.com'"),
+            ("zona_horaria", "VARCHAR(60) NOT NULL DEFAULT 'America/Hermosillo'"),
+            ("aceptar_pedidos_fuera_horario", f"BOOLEAN NOT NULL DEFAULT {bool_false}"),
+            ("costo_envio_domicilio", "NUMERIC(10, 2) NOT NULL DEFAULT 0.00"),
+            ("envio_gratis_desde", "NUMERIC(10, 2) NULL"),
         ],
         "productos": [
             ("controlar_stock", f"BOOLEAN NOT NULL DEFAULT {bool_false}"),
@@ -66,7 +70,11 @@ def _apply_safe_migrations() -> None:
         "ordenes": [
             ("descuento", "NUMERIC(10, 2) NOT NULL DEFAULT 0.00"),
             ("codigo_cupon", "VARCHAR(40) NULL"),
+            ("costo_envio", "NUMERIC(10, 2) NOT NULL DEFAULT 0.00"),
             ("propina", "NUMERIC(10, 2) NOT NULL DEFAULT 0.00"),
+            ("pago_con_efectivo", "NUMERIC(10, 2) NULL"),
+            ("cambio_efectivo", "NUMERIC(10, 2) NULL"),
+            ("notas_generales", "VARCHAR(280) NULL"),
             ("empleado_nombre", "VARCHAR(100) NULL"),
             ("empleado_rol", "VARCHAR(30) NULL"),
             ("cancelado_por", "VARCHAR(100) NULL"),
@@ -74,6 +82,12 @@ def _apply_safe_migrations() -> None:
         ],
         "detalles_orden": [
             ("modificadores", f"{json_type} NOT NULL DEFAULT '[]'"),
+        ],
+        "registros_llamada": [
+            ("resumen_llamada", "TEXT NULL"),
+            ("sentimiento", "VARCHAR(30) NULL"),
+            ("grabacion_url", "VARCHAR(500) NULL"),
+            ("motivo_fin", "VARCHAR(80) NULL"),
         ],
     }
 

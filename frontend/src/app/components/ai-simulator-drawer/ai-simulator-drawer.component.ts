@@ -268,6 +268,30 @@ export class AiSimulatorDrawerComponent {
       this.store.reservacionesActivas()[0]?.telefono ?? '+52 55 3910 2284';
     return [
       {
+        id: 'cotizar',
+        titulo: 'Cotización Previa en Pesos Mexicanos + Cambio Efectivo',
+        subtitulo: 'Calcula total exacto hablado MXN, envío y cambio para billete de $500 antes de confirmar',
+        escenario: 'cotizar_orden',
+        prompt: 'Hola, ¿me puedes cotizar 2 hamburguesas y unas papas trufadas a domicilio? Pago con billete de 500',
+        telefono: '+52 55 4821 9034',
+      },
+      {
+        id: 'buscar_menu',
+        titulo: 'Búsqueda Inteligente en Menú (Sin Mariscos / < $200)',
+        subtitulo: 'Filtra por alergias, dieta o presupuesto máximo devolviendo opciones habladas',
+        escenario: 'buscar_menu',
+        prompt: 'Tengo alergia a los mariscos, ¿qué tienes sin mariscos de menos de 200 pesos?',
+        telefono: '+52 55 4821 9034',
+      },
+      {
+        id: 'tiempo_espera',
+        titulo: 'Tiempo de Espera Dinámico según Carga Real de Cocina',
+        subtitulo: 'Consulta comandas activas en KDS y horario abierto/cerrado',
+        escenario: 'tiempo_espera',
+        prompt: '¿Están abiertos ahorita y cuánto tarda un pedido a domicilio?',
+        telefono: '+52 55 4821 9034',
+      },
+      {
         id: 'pickup',
         titulo: 'Pedido Pickup con Cupón BIENVENIDO10 + Upsell',
         subtitulo: 'Valida cupón, descuenta stock, genera tracking SMS y ofrece upsell',

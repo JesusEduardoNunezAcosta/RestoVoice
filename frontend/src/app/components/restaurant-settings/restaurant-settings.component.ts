@@ -353,6 +353,82 @@ import { RolEmpleado, TipoDescuento, UpsellSugerencia } from '../../models/pos.m
 
         <!-- Right 5 cols: Daily Hours & WhatsApp/SMS Notification Audit -->
         <div class="lg:col-span-5 space-y-5">
+          <!-- Zona Horaria, Modo Fuera de Horario y Envío a Domicilio (Vapi.ai) -->
+          <div class="pos-card rounded-2xl p-5 space-y-4">
+            <h2 class="text-sm font-bold text-slate-900 flex items-center gap-2 border-b border-slate-100 pb-3">
+              <lucide-icon [img]="icons.Clock" class="w-4 h-4 text-indigo-600"></lucide-icon>
+              Horario Local Vapi.ai y Tarifa de Envío a Domicilio
+            </h2>
+
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1.5">Zona Horaria del Restaurante</label>
+              <select
+                [(ngModel)]="zonaHoraria"
+                class="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
+              >
+                <option value="America/Hermosillo">Pacífico / Sonora (UTC-7 · Hermosillo)</option>
+                <option value="America/Mazatlan">Pacífico / Sinaloa (UTC-7 · Mazatlán)</option>
+                <option value="America/Mexico_City">Centro de México (UTC-6 · CDMX)</option>
+                <option value="America/Monterrey">Norte / Monterrey (UTC-6)</option>
+                <option value="America/Cancun">Sureste / Quintana Roo (UTC-5 · Cancún)</option>
+                <option value="America/Tijuana">Noroeste / Baja California (UTC-8 · Tijuana)</option>
+              </select>
+            </div>
+
+            <button
+              type="button"
+              (click)="aceptarPedidosFueraHorario = !aceptarPedidosFueraHorario"
+              class="w-full p-3.5 rounded-xl border text-left flex items-center justify-between gap-3 transition-all"
+              [ngClass]="
+                aceptarPedidosFueraHorario
+                  ? 'bg-indigo-50/70 border-indigo-300 text-indigo-950'
+                  : 'bg-slate-50 border-slate-200 text-slate-700'
+              "
+            >
+              <div class="min-w-0">
+                <div class="text-xs font-bold">Permitir pedidos telefónicos fuera de horario (Modo Demo)</div>
+                <div class="text-[11px] opacity-80 mt-0.5">
+                  {{
+                    aceptarPedidosFueraHorario
+                      ? 'Activo: Vapi toma pedidos a cualquier hora para pruebas y demos.'
+                      : 'Estricto: fuera de horario Vapi solo responde dudas y agenda reservaciones.'
+                  }}
+                </div>
+              </div>
+              <span
+                class="px-2.5 py-1 rounded-full text-[10px] font-extrabold shrink-0"
+                [ngClass]="aceptarPedidosFueraHorario ? 'bg-indigo-600 text-white' : 'bg-slate-300 text-slate-700'"
+              >
+                {{ aceptarPedidosFueraHorario ? 'ON' : 'OFF' }}
+              </span>
+            </button>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1.5">Costo Envío a Domicilio (MXN)</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="5"
+                  [(ngModel)]="costoEnvioDomicilio"
+                  placeholder="0 = Envío gratis"
+                  class="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm tabular-nums text-slate-900"
+                />
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1.5">Envío Gratis desde (MXN, opcional)</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="50"
+                  [(ngModel)]="envioGratisDesde"
+                  placeholder="Ej. 400 (vacío = sin tope)"
+                  class="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm tabular-nums text-slate-900"
+                />
+              </div>
+            </div>
+          </div>
+
           <!-- Hours by Day -->
           <div class="pos-card rounded-2xl p-5 space-y-3.5">
             <h2 class="text-sm font-bold text-slate-900 flex items-center gap-2 border-b border-slate-100 pb-3">
@@ -533,6 +609,10 @@ export class RestaurantSettingsComponent {
   newTrollName = '';
   sugerenciasUpsell: UpsellSugerencia[] = [];
   publicBaseUrl = 'https://restovoice-ai-pos.onrender.com';
+  zonaHoraria = 'America/Hermosillo';
+  aceptarPedidosFueraHorario = false;
+  costoEnvioDomicilio = 0;
+  envioGratisDesde: number | null = null;
 
   // Upsell form
   newUpsellTitulo = '';
@@ -596,6 +676,10 @@ export class RestaurantSettingsComponent {
         this.servicios = { ...cfg.servicios_disponibles };
         this.sugerenciasUpsell = (cfg.sugerencias_upsell || []).map((u) => ({ ...u }));
         this.publicBaseUrl = cfg.public_base_url || 'https://restovoice-ai-pos.onrender.com';
+        this.zonaHoraria = cfg.zona_horaria || 'America/Hermosillo';
+        this.aceptarPedidosFueraHorario = !!cfg.aceptar_pedidos_fuera_horario;
+        this.costoEnvioDomicilio = Number(cfg.costo_envio_domicilio || 0);
+        this.envioGratisDesde = cfg.envio_gratis_desde ?? null;
       }
     });
   }
@@ -700,6 +784,13 @@ export class RestaurantSettingsComponent {
         servicios_disponibles: { ...this.servicios },
         sugerencias_upsell: this.sugerenciasUpsell,
         public_base_url: this.publicBaseUrl,
+        zona_horaria: this.zonaHoraria,
+        aceptar_pedidos_fuera_horario: this.aceptarPedidosFueraHorario,
+        costo_envio_domicilio: Number(this.costoEnvioDomicilio) || 0,
+        envio_gratis_desde:
+          this.envioGratisDesde !== null && Number(this.envioGratisDesde) > 0
+            ? Number(this.envioGratisDesde)
+            : null,
       });
     } catch {
       this.store.pushToast('Error al guardar', 'No se pudo actualizar la configuración del restaurante.', 'error');

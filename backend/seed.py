@@ -116,6 +116,10 @@ def seed_default_config(db: Session) -> ConfiguracionRestaurante:
         },
         sugerencias_upsell=DEFAULT_UPSELLS,
         public_base_url="https://restovoice-ai-pos.onrender.com",
+        zona_horaria="America/Hermosillo",
+        aceptar_pedidos_fuera_horario=False,
+        costo_envio_domicilio=Decimal("0.00"),
+        envio_gratis_desde=None,
     )
     db.add(cfg)
     db.flush()

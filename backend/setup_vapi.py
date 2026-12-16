@@ -1,8 +1,11 @@
 r"""
-Script automático para registrar las 12 Tools de RestoVoice en Vapi.ai y vincularlas al asistente.
+Script automático para registrar las 17 Tools de RestoVoice v2.1 en Vapi.ai,
+aplicar blindaje de pronunciación MXN (formatPlan), mensajes de espera naturales,
+control de interrupciones/silencio y análisis post-llamada al asistente.
+
 Uso:
     $env:VAPI_API_KEY="tu_private_api_key"
-    .\.venv\Scripts\python.exe setup_vapi.py
+    .\.venv\Scripts\python.exe setup_vapi.py --webhook-url https://restovoice-ai-pos.onrender.com/api/ai/vapi-webhook
 """
 
 from __future__ import annotations
@@ -17,6 +20,27 @@ import httpx
 
 VAPI_BASE = "https://api.vapi.ai"
 DEFAULT_ASSISTANT_ID = "38e07627-1577-4db2-9720-dcef51398ac2"
+
+# Frases naturales de espera mientras el backend responde (evitan silencios incómodos)
+TOOL_REQUEST_START_MESSAGES: dict[str, str] = {
+    "consultar_info_restaurante": "Un momento, déjame confirmar esa información.",
+    "consultar_menu": "Un momentito, déjame revisar nuestra carta disponible.",
+    "buscar_en_menu": "Déjame filtrar las mejores opciones para ti.",
+    "consultar_tiempo_espera": "Un segundo, déjame revisar cómo está la cocina ahorita.",
+    "consultar_disponibilidad": "Un momentito, reviso nuestras mesas disponibles.",
+    "crear_reservacion": "Perfecto, estoy registrando tu reservación.",
+    "consultar_reservacion": "Déjame buscar tu reservación en el sistema.",
+    "reagendar_reservacion": "Un segundo, estoy actualizando tu reservación.",
+    "cancelar_reservacion": "Un momento, estoy cancelando tu reservación.",
+    "validar_cupon": "Déjame validar tu cupón de descuento.",
+    "cotizar_orden": "Un momentito, estoy calculando tu total exacto en pesos mexicanos.",
+    "crear_orden": "Perfecto, estoy registrando tu pedido y enviándolo a cocina.",
+    "modificar_orden": "Un segundo, estoy actualizando tu pedido en cocina.",
+    "cancelar_orden": "Déjame verificar el estado de tu orden en cocina.",
+    "consultar_estado_orden": "Un momento, reviso cómo va tu pedido.",
+    "transferir_humano": "Con mucho gusto, te comunico enseguida con recepción.",
+    # consultar_historial_cliente queda silencioso para no interrumpir el saludo
+}
 
 
 def detect_ngrok_webhook() -> str:
@@ -35,7 +59,7 @@ def detect_ngrok_webhook() -> str:
 
 
 def fetch_local_tool_definitions(local_api: str = "http://127.0.0.1:8000") -> list[dict[str, Any]]:
-    r = httpx.get(f"{local_api}/api/ai/tools-schema", timeout=5.0)
+    r = httpx.get(f"{local_api}/api/ai/tools-schema", timeout=10.0)
     r.raise_for_status()
     raw_tools = r.json().get("tools", [])
     cleaned: list[dict[str, Any]] = []
@@ -46,8 +70,21 @@ def fetch_local_tool_definitions(local_api: str = "http://127.0.0.1:8000") -> li
     return cleaned
 
 
+def _build_tool_messages(name: str) -> list[dict[str, Any]]:
+    filler = TOOL_REQUEST_START_MESSAGES.get(name)
+    if not filler:
+        return [{"type": "request-start", "content": ""}]
+    return [
+        {"type": "request-start", "content": filler},
+        {
+            "type": "request-failed",
+            "content": "Tuve un pequeño retraso con el sistema, déjame intentarlo de nuevo o comunicarte con recepción.",
+        },
+    ]
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Crea y vincula las 12 Tools de RestoVoice en Vapi.ai.")
+    parser = argparse.ArgumentParser(description="Crea y vincula las 17 Tools de RestoVoice v2.1 en Vapi.ai.")
     parser.add_argument("--api-key", default=os.getenv("VAPI_API_KEY", "").strip(), help="Vapi Private API Key")
     parser.add_argument("--assistant-id", default=os.getenv("VAPI_ASSISTANT_ID", DEFAULT_ASSISTANT_ID).strip())
     parser.add_argument("--webhook-url", default=os.getenv("VAPI_WEBHOOK_URL", "").strip())
@@ -72,7 +109,7 @@ def main() -> None:
         tool_defs = fetch_local_tool_definitions("http://127.0.0.1:8000")
     print(f"Herramientas cargadas desde FastAPI ({api_origin}): {len(tool_defs)}")
 
-    with httpx.Client(base_url=VAPI_BASE, headers=headers, timeout=20.0) as client:
+    with httpx.Client(base_url=VAPI_BASE, headers=headers, timeout=25.0) as client:
         # 1. Consultar tools existentes para evitar duplicados
         existing_resp = client.get("/tool")
         existing_resp.raise_for_status()
@@ -89,11 +126,13 @@ def main() -> None:
                 "url": webhook_url,
                 "headers": {"ngrok-skip-browser-warning": "true"},
             }
+            tool_messages = _build_tool_messages(name)
             if name in existing_by_name:
                 tid = existing_by_name[name]["id"]
                 patch_body = {
                     "function": fn,
                     "server": server_cfg,
+                    "messages": tool_messages,
                 }
                 pr = client.patch(f"/tool/{tid}", json=patch_body)
                 pr.raise_for_status()
@@ -105,6 +144,7 @@ def main() -> None:
                     "async": False,
                     "function": fn,
                     "server": server_cfg,
+                    "messages": tool_messages,
                 }
                 cr = client.post("/tool", json=create_body)
                 cr.raise_for_status()
@@ -136,13 +176,32 @@ def main() -> None:
         if system_prompt:
             model_cfg["messages"] = [{"role": "system", "content": system_prompt}]
 
+        # 3. Blindaje de voz TTS en español de México:
+        #    Desactiva el formateador inglés de dólares ('dollarAmount'/'number') de Vapi
+        #    y agrega reemplazos seguros de seguridad para MXN/ORD-/pzas.
         voice_cfg = dict(asst.get("voice") or {})
         if voice_cfg.get("provider") == "cartesia":
             voice_cfg["language"] = "es"
+        chunk_plan = dict(voice_cfg.get("chunkPlan") or {})
+        chunk_plan["enabled"] = True
+        chunk_plan["formatPlan"] = {
+            "enabled": True,
+            "formattersEnabled": ["markdown", "stripAsterisk"],
+            "replacements": [
+                {"type": "exact", "key": "MXN", "value": "pesos mexicanos"},
+                {"type": "exact", "key": "mxn", "value": "pesos mexicanos"},
+                {"type": "exact", "key": "ORD-", "value": "orden "},
+                {"type": "exact", "key": "RES-", "value": "reservación "},
+                {"type": "exact", "key": "pzas", "value": "piezas"},
+                {"type": "exact", "key": "pza", "value": "pieza"},
+                {"type": "exact", "key": "RestoVoice", "value": "Resto Voice"},
+            ],
+        }
+        voice_cfg["chunkPlan"] = chunk_plan
 
         patch_asst: dict[str, Any] = {
             "name": asst.get("name") if asst.get("name") and asst.get("name") != "Riley" else "RestoVoice",
-            "firstMessage": "Buenas tardes, gracias por llamar a Resto Voice Bistro, ¿en qué te puedo ayudar hoy?",
+            "firstMessage": "¡Hola! Gracias por llamar a Resto Voice Bistro, ¿en qué te puedo ayudar hoy?",
             "endCallFunctionEnabled": True,
             "endCallMessage": "Muchas gracias por llamar a Resto Voice Bistro, ¡que tengas un excelente día!",
             "endCallPhrases": [
@@ -152,6 +211,34 @@ def main() -> None:
                 "hasta pronto",
                 "que disfrutes tu pedido",
             ],
+            "silenceTimeoutSeconds": 25,
+            "stopSpeakingPlan": {
+                "numWords": 2,
+                "voiceSeconds": 0.25,
+                "backoffSeconds": 0.8,
+            },
+            "analysisPlan": {
+                "summaryPrompt": (
+                    "Resume en español de México en máximo 2 frases breves el motivo de la llamada, "
+                    "la acción realizada (pedido, cotización, reservación, reagenda, cancelación o transferencia) "
+                    "y el resultado final."
+                ),
+                "structuredDataPrompt": (
+                    "Clasifica el sentimiento general del cliente al terminar la llamada "
+                    "('positivo', 'neutral' o 'negativo') e indica si se resolvió su solicitud."
+                ),
+                "structuredDataSchema": {
+                    "type": "object",
+                    "properties": {
+                        "sentimiento": {
+                            "type": "string",
+                            "enum": ["positivo", "neutral", "negativo"],
+                        },
+                        "objetivo_cumplido": {"type": "boolean"},
+                    },
+                    "required": ["sentimiento", "objetivo_cumplido"],
+                },
+            },
             "server": {
                 "url": webhook_url,
                 "headers": {"ngrok-skip-browser-warning": "true"},
@@ -164,7 +251,11 @@ def main() -> None:
 
         upd = client.patch(f"/assistant/{args.assistant_id}", json=patch_asst)
         upd.raise_for_status()
-        print(f"\n¡Listo! {len(tool_ids)} herramientas, System Prompt (cifras en español) y colgado automático (endCall) aplicados al asistente '{upd.json().get('name')}' ({args.assistant_id}).")
+        print(
+            f"\n¡Listo! {len(tool_ids)} herramientas con mensajes de espera, blindaje MXN (formatPlan), "
+            f"control de interrupciones y análisis post-llamada aplicados al asistente "
+            f"'{upd.json().get('name')}' ({args.assistant_id})."
+        )
 
 
 if __name__ == "__main__":

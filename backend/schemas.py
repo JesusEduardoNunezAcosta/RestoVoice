@@ -40,6 +40,10 @@ class ConfiguracionRestauranteOut(BaseModel):
     servicios_disponibles: Dict[str, bool]
     sugerencias_upsell: List[Dict[str, Any]] = []
     public_base_url: str = "https://restovoice-ai-pos.onrender.com"
+    zona_horaria: str = "America/Hermosillo"
+    aceptar_pedidos_fuera_horario: bool = False
+    costo_envio_domicilio: float = 0.0
+    envio_gratis_desde: Optional[float] = None
     updated_at: datetime
 
 
@@ -53,6 +57,10 @@ class ConfiguracionRestauranteUpdate(BaseModel):
     servicios_disponibles: Dict[str, bool]
     sugerencias_upsell: Optional[List[Dict[str, Any]]] = None
     public_base_url: Optional[str] = None
+    zona_horaria: Optional[str] = None
+    aceptar_pedidos_fuera_horario: Optional[bool] = None
+    costo_envio_domicilio: Optional[float] = Field(default=None, ge=0)
+    envio_gratis_desde: Optional[float] = Field(default=None, ge=0)
 
 
 # --- Empleados, PIN y Roles ---
@@ -284,6 +292,8 @@ class OrdenCreate(BaseModel):
     origen: OrigenOrden = OrigenOrden.pos_manual
     propina: float = Field(default=0.0, ge=0)
     codigo_cupon: Optional[str] = None
+    pago_con_efectivo: Optional[float] = Field(default=None, ge=0)
+    notas_generales: Optional[str] = Field(default=None, max_length=280)
     empleado_nombre: Optional[str] = None
     empleado_rol: Optional[str] = None
     items: List[DetalleOrdenCreate] = Field(..., min_length=1)
@@ -299,9 +309,31 @@ class OrdenAIRequest(BaseModel):
     iva_incluido: bool = False
     propina: float = Field(default=0.0, ge=0)
     codigo_cupon: Optional[str] = None
+    pago_con_efectivo: Optional[float] = Field(default=None, ge=0)
+    notas_generales: Optional[str] = Field(default=None, max_length=280)
     items: List[DetalleOrdenCreate] = Field(..., min_length=1)
     registrar_llamada: bool = False
     transcripcion: Optional[List[dict[str, Any]]] = None
+
+
+class CotizarOrdenAIRequest(BaseModel):
+    tipo: TipoOrden = TipoOrden.recoger
+    codigo_cupon: Optional[str] = None
+    propina: float = Field(default=0.0, ge=0)
+    pago_con_efectivo: Optional[float] = Field(default=None, ge=0)
+    items: List[DetalleOrdenCreate] = Field(..., min_length=1)
+
+
+class CancelarOrdenAIRequest(BaseModel):
+    telefono: Optional[str] = None
+    cliente_nombre: Optional[str] = None
+    motivo: str = Field(default="Cancelada por el cliente vía telefónica", max_length=240)
+
+
+class ReagendarReservacionAIRequest(BaseModel):
+    fecha_hora: datetime
+    personas: Optional[int] = Field(default=None, ge=1, le=20)
+    notas: Optional[str] = Field(default=None, max_length=255)
 
 
 class OrdenModificarAIRequest(BaseModel):
@@ -372,8 +404,12 @@ class OrdenOut(BaseModel):
     descuento: float = 0.0
     codigo_cupon: Optional[str] = None
     impuestos: float
+    costo_envio: float = 0.0
     propina: float = 0.0
     total: float
+    pago_con_efectivo: Optional[float] = None
+    cambio_efectivo: Optional[float] = None
+    notas_generales: Optional[str] = None
     iva_incluido: bool
     estado: EstadoOrden
     pagada: bool
@@ -460,6 +496,10 @@ class RegistroLlamadaOut(BaseModel):
     referencia_id: Optional[str] = None
     whatsapp_enviado: bool = False
     escalada_humano: bool = False
+    resumen_llamada: Optional[str] = None
+    sentimiento: Optional[str] = None
+    grabacion_url: Optional[str] = None
+    motivo_fin: Optional[str] = None
     created_at: datetime
 
 

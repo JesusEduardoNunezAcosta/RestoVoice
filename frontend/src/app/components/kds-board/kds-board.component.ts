@@ -229,6 +229,19 @@ import { EstadoOrden, Orden } from '../../models/pos.models';
                       }
                     </div>
                   }
+
+                  @if (orden.notas_generales || (orden.pago_con_efectivo && orden.cambio_efectivo !== null && orden.cambio_efectivo !== undefined)) {
+                    <div class="mt-2 px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-950 space-y-0.5">
+                      @if (orden.pago_con_efectivo && orden.cambio_efectivo !== null && orden.cambio_efectivo !== undefined) {
+                        <div class="tabular-nums font-bold">
+                          💵 Efectivo: paga con \${{ orden.pago_con_efectivo | number : '1.2-2' }} · Cambio: \${{ orden.cambio_efectivo | number : '1.2-2' }} MXN
+                        </div>
+                      }
+                      @if (orden.notas_generales && !orden.pago_con_efectivo) {
+                        <div>{{ orden.notas_generales }}</div>
+                      }
+                    </div>
+                  }
                 </div>
               </div>
 
