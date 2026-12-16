@@ -65,18 +65,19 @@ Adicionalmente, se mantuvo intacta la regla estricta del escudo anti-troll/albur
   * Al crear una orden (desde POS o Voz IA), se valida la existencia y se **descuentan las porciones automáticamente**. Si llega a `0`, el platillo cambia a `disponible = false` tanto en el POS como en el menú de la IA.
   * Al **cancelar** una comanda o quitar un platillo al modificarla, las porciones se **restauran automáticamente** al inventario y reactivan la disponibilidad.
 
-#### 7. Acceso por PIN y Roles + Bitácora de Auditoría
+#### 7. Acceso por PIN, Roles Estrictos, Edición de Pedidos y Bitácora de Auditoría
 * **Pantalla de PIN (`PinLoginComponent`):** Acceso rápido mediante teclado táctil de 4 dígitos (`POST /api/auth/pin`) y botón de cambio de turno/bloqueo en la barra superior.
-* **Matriz de Permisos por Rol:**
+* **Edición de Pedidos Activos (`PATCH /api/ordenes/{id}/items` + `EditOrderModalComponent`):** Permite a **Mesero**, **Cajero** y **Administrador** agregar platillos, ajustar cantidades/notas o quitar artículos individuales de una orden activa (sincronizando stock, totales, KDS y seguimiento en vivo), impidiendo vaciar el pedido completo para no evadir el control de cancelaciones.
+* **Matriz Estricta de Permisos por Rol (aplicada en Backend API y UI):**
 
-| Rol | PIN Demo | Vistas Permitidas | Cancelar Comandas | Corte de Caja | Menú / Precios / Config |
-| :--- | :---: | :--- | :---: | :---: | :---: |
-| **Administrador** | `1234` | Todas (7 módulos) | Directo | Sí | Sí |
-| **Cajero** | `2222` | POS, KDS, Mesas, Analítica, Llamadas | Directo | Sí | No |
-| **Mesero** | `3333` | POS, KDS, Mesas | Requiere PIN Admin/Cajero | No | No |
-| **Cocina** | `4444` | Solo Monitor KDS | Requiere PIN Admin/Cajero | No | No |
+| Rol | PIN Demo | Tomar / Editar Pedido | Iniciar Prep. / Marcar Lista | Entregar Pedido | Cancelar `pendiente` | Cancelar en `preparando` / `lista` | Corte / Config |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Administrador** | `1234` | Sí | Sí | Sí | Sí | **Sí (Único)** | Todo |
+| **Cajero** | `2222` | Sí | No | Sí | Sí | **No** | Corte de Caja |
+| **Mesero** | `3333` | Sí (sin cancelar) | No | Sí | **No** | **No** | No |
+| **Chef / Cocina** | `4444` | No | **Sí (Único flujo)** | No | **No** | **No** | No |
 
-* **Autorización en KDS y Auditoría:** Si un empleado con rol `Cocina` o `Mesero` intenta cancelar una comanda, el backend exige un `pin_autorizacion` de un Admin o Cajero (`HTTP 403` si no es válido). Todas las acciones críticas (inicios de sesión, creación/cobro/cancelación de órdenes, cambios de stock/precios, cortes de caja) se registran en `registros_auditoria` (`GET /api/auditoria`).
+* **Validación en servidor y Auditoría:** Cualquier intento fuera de rol (por ejemplo, Mesero intentando iniciar preparación o cancelar, Chef intentando entregar o editar, o Cajero intentando cancelar una orden que ya entró en preparación) es bloqueado con `HTTP 403`. Todas las acciones críticas se registran en `registros_auditoria` (`GET /api/auditoria`).
 
 #### 8. Gestión de Propinas y Cupones de Descuento
 * **Propinas:** Selector rápido (`0%`, `10%`, `15%` o monto personalizado) tanto en la Terminal POS como al cobrar una mesa ocupada, reflejado en totales, ticket térmico y analítica de turno.
@@ -137,6 +138,7 @@ Adicionalmente, se mantuvo intacta la regla estricta del escudo anti-troll/albur
   * `components/pin-login/pin-login.component.ts` — Pantalla de acceso rápido por PIN de 4 dígitos y roles.
   * `components/thermal-ticket-modal/thermal-ticket-modal.component.ts` — Impresión térmica 58mm/80mm con QR real (`qrcode`).
   * `components/split-bill-modal/split-bill-modal.component.ts` — División de cuenta en partes iguales o por platillo.
+  * `components/edit-order-modal/edit-order-modal.component.ts` — Modificación de platillos, notas y cantidades para Mesero/Cajero/Admin sin cancelar la orden.
   * `components/menu-manager/menu-manager.component.ts` — CRUD completo de menú, extras y stock por porciones.
   * `components/analytics-cash-close/analytics-cash-close.component.ts` — Gráficas, Corte de Caja (PDF/CSV) y auditoría.
 * **Componentes existentes actualizados:** `app.component.ts`, `sidebar.component.ts`, `topbar.component.ts`, `pos-terminal.component.ts`, `kds-board.component.ts`, `tables-reservations.component.ts`, `restaurant-settings.component.ts`, `ai-simulator-drawer.component.ts`, `pos-store.service.ts`, `pos.models.ts` y `styles.css` (`@media print`).
@@ -150,7 +152,7 @@ Se ejecutaron pruebas automatizadas de extremo a extremo sobre el backend y comp
 | Prueba / Validación | Resultado | Detalle Verificado |
 | :--- | :---: | :--- |
 | **API Health & 12 Tools Schema** | Aprobado | `version: 2.0.0`, 12 tools válidas en `GET /api/ai/tools-schema`. |
-| **Autenticación PIN & Permisos** | Aprobado | Admin (`1234`) con acceso total; Cocina (`4444`) bloqueada en cancelación (`HTTP 403`) hasta ingresar PIN autorizado. |
+| **Autenticación PIN & Permisos Estrictos** | Aprobado | Mesero edita/entrega (sin preparar/cancelar); Chef solo prepara/marca lista; Cajero solo cancela `pendiente`; solo Admin cancela en `preparando`/`lista` (`HTTP 403` verificado en todos los casos). |
 | **CRUD Menú, Modificadores & Stock** | Aprobado | Alta/edición/borrado, descuento automático de porciones (`8 → 6`) y restauración al cancelar (`6 → 8`). |
 | **Cupones, Propinas y Totales** | Aprobado | Validación `BIENVENIDO10` / `RESTO50`, cálculo servidor de descuento + IVA + propina. |
 | **Tracking Público + WebSocket** | Aprobado | `GET /api/public/seguimiento/{folio}`, `WS /ws/seguimiento/{folio}` y enlace incluido en SMS. |

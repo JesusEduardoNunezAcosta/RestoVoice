@@ -62,6 +62,7 @@ from schemas import (
     OrdenCreate,
     OrdenEstadoUpdate,
     OrdenModificarAIRequest,
+    OrdenModificarPOSRequest,
     OrdenOut,
     PinLoginRequest,
     PinLoginResponse,
@@ -1714,6 +1715,141 @@ async def create_orden_pos(
     return out
 
 
+@app.patch("/api/ordenes/{orden_id}/items", response_model=OrdenOut)
+async def update_orden_items(
+    orden_id: int,
+    body: OrdenModificarPOSRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    """Permite a Mesero, Cajero o Admin modificar un pedido activo (agregar, editar notas/modificadores o borrar platillos sin cancelar la orden)."""
+    actor_nombre = (body.empleado_nombre or "Personal POS").strip()
+    actor_rol = (body.empleado_rol or "").strip().lower()
+    if actor_rol == "cocina":
+        raise HTTPException(
+            status_code=403,
+            detail="Cocina (Chef) no puede modificar los platillos del pedido. Solicítalo a un Mesero, Cajero o Administrador.",
+        )
+
+    orden = (
+        db.query(Orden)
+        .options(joinedload(Orden.detalles).joinedload(DetalleOrden.producto), joinedload(Orden.mesa))
+        .filter(Orden.id == orden_id)
+        .first()
+    )
+    if not orden:
+        raise HTTPException(status_code=404, detail="Orden no encontrada.")
+    if orden.estado in (EstadoOrden.entregada, EstadoOrden.cancelada):
+        raise HTTPException(
+            status_code=400,
+            detail=f"No se puede modificar una orden en estado '{orden.estado.value}'.",
+        )
+    if not body.items:
+        raise HTTPException(
+            status_code=400,
+            detail="No puedes dejar el pedido sin platillos. Para cancelar la orden completa, debe hacerlo Caja (si está pendiente) o Administración.",
+        )
+
+    touched_products: list[Producto] = []
+
+    # 1. Restaurar temporalmente el stock de los detalles anteriores
+    for old_det in list(orden.detalles):
+        if old_det.producto and old_det.producto.controlar_stock:
+            old_det.producto.stock_disponible = int(old_det.producto.stock_disponible or 0) + int(old_det.cantidad)
+            if old_det.producto.stock_disponible > 0:
+                old_det.producto.disponible = True
+            touched_products.append(old_det.producto)
+
+    # 2. Construir nuevos detalles validando disponibilidad y descontando stock actualizado
+    new_detalles: list[DetalleOrden] = []
+    raw_sum = Decimal("0.00")
+    for raw_item in body.items:
+        prod = _resolve_producto(db, raw_item.producto_id, raw_item.nombre_producto)
+        if not prod.disponible and not prod.controlar_stock:
+            raise HTTPException(status_code=400, detail=f"El producto '{prod.nombre}' está agotado.")
+        if consume_stock_for_item(prod, raw_item.cantidad):
+            touched_products.append(prod)
+        mods_resolved, extra_unit = _resolve_item_modifiers(prod, [m.model_dump() for m in raw_item.modificadores])
+        unit_price = _q2(Decimal(prod.precio) + extra_unit)
+        line_sub = _q2(unit_price * raw_item.cantidad)
+        raw_sum += line_sub
+        new_detalles.append(
+            DetalleOrden(
+                producto_id=prod.id,
+                cantidad=raw_item.cantidad,
+                precio_unitario=unit_price,
+                notas=raw_item.notas.strip() if raw_item.notas else None,
+                modificadores=mods_resolved,
+                subtotal=line_sub,
+            )
+        )
+
+    orden.detalles.clear()
+    db.flush()
+    for nd in new_detalles:
+        orden.detalles.append(nd)
+
+    descuento_amt = Decimal(orden.descuento or 0)
+    if orden.codigo_cupon:
+        valido, desc_calc, _, _ = evaluate_coupon(db, orden.codigo_cupon, raw_sum)
+        descuento_amt = desc_calc if valido else Decimal("0.00")
+
+    subtotal, descuento_amt, impuestos, total = _recalculate_order_totals(
+        raw_sum=raw_sum,
+        iva_incluido=orden.iva_incluido,
+        descuento=descuento_amt,
+        propina=Decimal(orden.propina or 0),
+    )
+    orden.subtotal = subtotal
+    orden.descuento = descuento_amt
+    orden.impuestos = impuestos
+    orden.total = total
+
+    log_auditoria(
+        db,
+        empleado_nombre=actor_nombre,
+        empleado_rol=actor_rol or "pos",
+        accion="modificar_orden",
+        entidad="orden",
+        referencia_id=orden.folio,
+        detalle=f"Editó platillos de {orden.folio} ({len(new_detalles)} líneas) · Nuevo total ${float(total):.2f} MXN",
+    )
+
+    cfg = _get_or_init_config(db)
+    db.commit()
+    db.refresh(orden)
+    orden = (
+        db.query(Orden)
+        .options(joinedload(Orden.detalles).joinedload(DetalleOrden.producto), joinedload(Orden.mesa))
+        .filter(Orden.id == orden.id)
+        .first()
+    )
+    assert orden is not None
+    out = _serialize_orden(orden, base_url=cfg.public_base_url)
+
+    if orden.telefono:
+        background_tasks.add_task(
+            _bg_send_order_status_update,
+            folio=orden.folio,
+            cliente_nombre=orden.cliente_nombre,
+            telefono=orden.telefono,
+            estado="modificada",
+            tipo=orden.tipo.value,
+            restaurante=cfg.nombre_restaurante,
+            tracking_url=out.tracking_url,
+        )
+
+    await ws_manager.broadcast("orden_actualizada", out.model_dump(mode="json"))
+    await ws_manager.broadcast_tracking(orden.folio, serialize_public_tracking(orden, cfg))
+    unique_touched = {p.id: p for p in touched_products}.values()
+    for tp in unique_touched:
+        await ws_manager.broadcast("producto_actualizado", ProductoOut.model_validate(tp).model_dump(mode="json"))
+    if orden.mesa:
+        await ws_manager.broadcast("mesa_actualizada", _serialize_mesa(db, orden.mesa).model_dump(mode="json"))
+    await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+    return out
+
+
 @app.patch("/api/ordenes/{orden_id}/estado", response_model=OrdenOut)
 async def update_orden_estado(
     orden_id: int,
@@ -1730,30 +1866,41 @@ async def update_orden_estado(
     if not orden:
         raise HTTPException(status_code=404, detail="Orden no encontrada.")
 
-    # Si se cancela desde rol restringido (mesero/cocina), validar PIN de autorización de admin/cajero
+    prev_estado = orden.estado
     actor_nombre = body.empleado_nombre or "Personal POS"
-    actor_rol = (body.empleado_rol or "").lower()
-    if body.estado == EstadoOrden.cancelada and actor_rol in ("mesero", "cocina"):
-        if not body.pin_autorizacion:
+    actor_rol = (body.empleado_rol or "").strip().lower()
+
+    # --- REGLAS ESTRICTAS DE PERMISOS POR ROL ---
+    if actor_rol:
+        if body.estado == EstadoOrden.preparando and actor_rol not in ("cocina", "admin"):
             raise HTTPException(
                 status_code=403,
-                detail="Solo Admin o Cajero puede cancelar comandas. Ingresa un PIN de autorización.",
+                detail="Solo Cocina (Chef) o Administrador puede marcar 'Iniciar Preparación'.",
             )
-        auth_emp = (
-            db.query(Empleado)
-            .filter(
-                Empleado.pin == body.pin_autorizacion.strip(),
-                Empleado.activo == True,  # noqa: E712
-                Empleado.rol.in_([RolEmpleado.admin, RolEmpleado.cajero]),
+        if body.estado == EstadoOrden.lista and actor_rol not in ("cocina", "admin"):
+            raise HTTPException(
+                status_code=403,
+                detail="Solo Cocina (Chef) o Administrador puede marcar una orden como 'Lista'.",
             )
-            .first()
-        )
-        if not auth_emp:
-            raise HTTPException(status_code=403, detail="PIN de autorización inválido (requiere Admin o Cajero).")
-        actor_nombre = f"{actor_nombre} (Aut. {auth_emp.nombre})"
-        actor_rol = auth_emp.rol.value
+        if body.estado == EstadoOrden.entregada and actor_rol not in ("mesero", "cajero", "admin"):
+            raise HTTPException(
+                status_code=403,
+                detail="Cocina solo puede iniciar preparación y marcar lista. La entrega corresponde a Mesero, Cajero o Administrador.",
+            )
+        if body.estado == EstadoOrden.cancelada:
+            if prev_estado == EstadoOrden.entregada:
+                raise HTTPException(status_code=400, detail="Una orden ya entregada no puede cancelarse.")
+            if actor_rol in ("mesero", "cocina"):
+                raise HTTPException(
+                    status_code=403,
+                    detail="El Mesero y Cocina no pueden cancelar pedidos. Solo Cajero (si está pendiente) o Administrador puede cancelar.",
+                )
+            if prev_estado in (EstadoOrden.preparando, EstadoOrden.lista) and actor_rol != "admin":
+                raise HTTPException(
+                    status_code=403,
+                    detail="Este pedido ya está en preparación o listo. Únicamente el Administrador puede cancelarlo.",
+                )
 
-    prev_estado = orden.estado
     orden.estado = body.estado
 
     # Si se cancela, restaurar porciones de stock y liberar mesa si aplica

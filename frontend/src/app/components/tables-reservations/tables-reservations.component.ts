@@ -7,6 +7,7 @@ import {
   CalendarClock,
   CheckCircle2,
   CreditCard,
+  Edit3,
   Landmark,
   LayoutGrid,
   LucideAngularModule,
@@ -362,21 +363,31 @@ import { Mesa, MetodoPago, Orden, Reservacion } from '../../models/pos.models';
                     </div>
                   </div>
 
-                  <div class="grid grid-cols-2 gap-2">
+                  <div class="grid grid-cols-3 gap-1.5">
+                    @if (store.currentPermisos().puede_modificar_orden) {
+                      <button
+                        type="button"
+                        (click)="openEdit(ord)"
+                        class="min-h-[42px] rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold flex items-center justify-center gap-1"
+                      >
+                        <lucide-icon [img]="icons.Edit3" class="w-3.5 h-3.5"></lucide-icon>
+                        Editar
+                      </button>
+                    }
                     <button
                       type="button"
                       (click)="openSplit(ord)"
-                      class="min-h-[42px] rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-xs font-bold flex items-center justify-center gap-1.5"
+                      class="min-h-[42px] rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-xs font-bold flex items-center justify-center gap-1"
                     >
-                      <lucide-icon [img]="icons.Split" class="w-4 h-4"></lucide-icon>
-                      Dividir Cuenta
+                      <lucide-icon [img]="icons.Split" class="w-3.5 h-3.5"></lucide-icon>
+                      Dividir
                     </button>
                     <button
                       type="button"
                       (click)="openTicket(ord)"
-                      class="min-h-[42px] rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-bold flex items-center justify-center gap-1.5"
+                      class="min-h-[42px] rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-bold flex items-center justify-center gap-1"
                     >
-                      <lucide-icon [img]="icons.Printer" class="w-4 h-4"></lucide-icon>
+                      <lucide-icon [img]="icons.Printer" class="w-3.5 h-3.5"></lucide-icon>
                       Ticket QR
                     </button>
                   </div>
@@ -550,6 +561,7 @@ export class TablesReservationsComponent {
     BellRing,
     Split,
     Printer,
+    Edit3,
   };
 
   readonly selectedZone = signal<string>('Todas');
@@ -648,6 +660,11 @@ export class TablesReservationsComponent {
   totalConPropina(orden: Orden): number {
     const tip = Math.round(orden.subtotal * (this.cobroTipPct() / 100) * 100) / 100;
     return Math.round((orden.total + tip) * 100) / 100;
+  }
+
+  openEdit(orden: Orden): void {
+    this.closeModals();
+    this.store.openEditOrder(orden);
   }
 
   openSplit(orden: Orden): void {

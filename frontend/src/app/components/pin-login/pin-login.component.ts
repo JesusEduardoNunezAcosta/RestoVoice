@@ -132,10 +132,10 @@ export class PinLoginComponent {
   readonly submitting = signal<boolean>(false);
 
   readonly quickRoles = [
-    { label: 'Admin', desc: 'Acceso total', pin: '1234' },
-    { label: 'Cajero', desc: 'POS, Corte, Cancelar', pin: '2222' },
-    { label: 'Mesero', desc: 'POS, Mesas, KDS', pin: '3333' },
-    { label: 'Cocina', desc: 'Solo Monitor KDS', pin: '4444' },
+    { label: 'Admin', desc: 'Control total (cancela todo)', pin: '1234' },
+    { label: 'Cajero', desc: 'Cobra, corte, cancela pend.', pin: '2222' },
+    { label: 'Mesero', desc: 'Toma, edita y entrega', pin: '3333' },
+    { label: 'Chef / Cocina', desc: 'Solo preparar y marcar lista', pin: '4444' },
   ];
 
   appendDigit(d: string): void {

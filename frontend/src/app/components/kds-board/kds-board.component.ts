@@ -6,9 +6,10 @@ import {
   CheckCircle2,
   ChefHat,
   Clock,
+  Edit3,
   ExternalLink,
   Flame,
-  KeyRound,
+  Lock,
   LucideAngularModule,
   Monitor,
   PhoneCall,
@@ -96,6 +97,17 @@ import { EstadoOrden, Orden } from '../../models/pos.models';
                   </div>
 
                   <div class="flex items-center gap-1.5">
+                    @if (store.currentPermisos().puede_modificar_orden) {
+                      <button
+                        type="button"
+                        (click)="store.openEditOrder(orden)"
+                        title="Modificar platillos o notas del pedido"
+                        class="h-7 px-2 rounded-lg border border-slate-200 bg-white hover:bg-indigo-50 hover:border-indigo-300 text-slate-700 hover:text-indigo-700 text-[11px] font-bold flex items-center gap-1"
+                      >
+                        <lucide-icon [img]="icons.Edit3" class="w-3 h-3"></lucide-icon>
+                        <span>Editar</span>
+                      </button>
+                    }
                     <button
                       type="button"
                       (click)="store.openThermalTicket(orden)"
@@ -220,46 +232,78 @@ import { EstadoOrden, Orden } from '../../models/pos.models';
                 </div>
               </div>
 
-              <!-- One-Tap Workflow Action Footer + Cancel Button -->
+              <!-- Role-Strict Workflow Action Footer -->
               <div class="p-3.5 bg-slate-50 border-t border-slate-100 flex items-center gap-2">
                 @if (orden.estado === 'pendiente') {
-                  <button
-                    type="button"
-                    (click)="advance(orden, 'preparando')"
-                    class="tactile-btn flex-1 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm"
-                  >
-                    <lucide-icon [img]="icons.Flame" class="w-4 h-4"></lucide-icon>
-                    Iniciar Preparación
-                  </button>
+                  @if (store.currentPermisos().puede_iniciar_preparacion) {
+                    <button
+                      type="button"
+                      (click)="advance(orden, 'preparando')"
+                      class="tactile-btn flex-1 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm"
+                    >
+                      <lucide-icon [img]="icons.Flame" class="w-4 h-4"></lucide-icon>
+                      Iniciar Preparación
+                    </button>
+                  } @else {
+                    <div class="flex-1 min-h-[48px] px-3 rounded-xl bg-slate-100 border border-slate-200 text-slate-500 text-xs font-semibold flex items-center justify-center gap-1.5">
+                      <lucide-icon [img]="icons.ChefHat" class="w-4 h-4 text-slate-400"></lucide-icon>
+                      En espera de Cocina (Chef)
+                    </div>
+                  }
                 } @else if (orden.estado === 'preparando') {
-                  <button
-                    type="button"
-                    (click)="advance(orden, 'lista')"
-                    class="tactile-btn flex-1 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm"
-                  >
-                    <lucide-icon [img]="icons.CheckCircle2" class="w-4 h-4"></lucide-icon>
-                    Marcar Lista
-                  </button>
+                  @if (store.currentPermisos().puede_marcar_lista) {
+                    <button
+                      type="button"
+                      (click)="advance(orden, 'lista')"
+                      class="tactile-btn flex-1 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm"
+                    >
+                      <lucide-icon [img]="icons.CheckCircle2" class="w-4 h-4"></lucide-icon>
+                      Marcar Lista
+                    </button>
+                  } @else {
+                    <div class="flex-1 min-h-[48px] px-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold flex items-center justify-center gap-1.5">
+                      <lucide-icon [img]="icons.Flame" class="w-4 h-4 text-amber-500"></lucide-icon>
+                      Cocinando en progreso...
+                    </div>
+                  }
                 } @else if (orden.estado === 'lista') {
-                  <button
-                    type="button"
-                    (click)="advance(orden, 'entregada')"
-                    class="tactile-btn flex-1 rounded-xl bg-[#18181B] hover:bg-zinc-800 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm"
-                  >
-                    <lucide-icon [img]="icons.CheckCircle2" class="w-4 h-4"></lucide-icon>
-                    Entregada
-                  </button>
+                  @if (store.currentPermisos().puede_entregar_orden) {
+                    <button
+                      type="button"
+                      (click)="advance(orden, 'entregada')"
+                      class="tactile-btn flex-1 rounded-xl bg-[#18181B] hover:bg-zinc-800 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm"
+                    >
+                      <lucide-icon [img]="icons.CheckCircle2" class="w-4 h-4"></lucide-icon>
+                      Entregada
+                    </button>
+                  } @else {
+                    <div class="flex-1 min-h-[48px] px-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center justify-center gap-1.5">
+                      <lucide-icon [img]="icons.CheckCircle2" class="w-4 h-4 text-emerald-600"></lucide-icon>
+                      Lista · Esperando entrega (Mesero/Caja)
+                    </div>
+                  }
                 }
 
-                <button
-                  type="button"
-                  (click)="openCancelModal(orden)"
-                  title="Cancelar comanda"
-                  class="tactile-btn px-3.5 rounded-xl bg-white border border-rose-200 hover:bg-rose-50 text-rose-600 text-xs font-bold flex items-center justify-center gap-1.5 shrink-0"
-                >
-                  <lucide-icon [img]="icons.XCircle" class="w-4 h-4"></lucide-icon>
-                  <span class="hidden sm:inline">Cancelar</span>
-                </button>
+                <!-- Botón Cancelar: Cajero solo si está pendiente; Admin en cualquier estado; Mesero/Chef nunca -->
+                @if (canCancelOrder(orden)) {
+                  <button
+                    type="button"
+                    (click)="openCancelModal(orden)"
+                    title="Cancelar comanda"
+                    class="tactile-btn px-3.5 rounded-xl bg-white border border-rose-200 hover:bg-rose-50 text-rose-600 text-xs font-bold flex items-center justify-center gap-1.5 shrink-0"
+                  >
+                    <lucide-icon [img]="icons.XCircle" class="w-4 h-4"></lucide-icon>
+                    <span class="hidden sm:inline">Cancelar</span>
+                  </button>
+                } @else if (store.currentPermisos().puede_cancelar_pendiente && orden.estado !== 'pendiente') {
+                  <div
+                    title="Una vez en preparación, únicamente el Administrador puede cancelar este pedido"
+                    class="min-h-[48px] px-3 rounded-xl bg-slate-100 border border-slate-200 text-slate-400 text-[11px] font-bold flex items-center justify-center gap-1 shrink-0 cursor-not-allowed"
+                  >
+                    <lucide-icon [img]="icons.Lock" class="w-3.5 h-3.5"></lucide-icon>
+                    <span class="hidden sm:inline">Solo Admin</span>
+                  </div>
+                }
               </div>
             </article>
           }
@@ -311,23 +355,6 @@ import { EstadoOrden, Orden } from '../../models/pos.models';
                 class="w-full h-10 mt-2.5 px-3 rounded-xl border border-slate-200 text-sm focus:outline-none"
               />
             </div>
-
-            <!-- PIN de autorización si el rol actual no tiene permiso de cancelar -->
-            @if (!store.currentPermisos().puede_cancelar_comanda) {
-              <div class="p-3.5 rounded-xl bg-rose-50 border border-rose-200 space-y-2">
-                <div class="text-xs font-bold text-rose-900 flex items-center gap-1.5">
-                  <lucide-icon [img]="icons.KeyRound" class="w-3.5 h-3.5 text-rose-600"></lucide-icon>
-                  Autorización de Encargado / Cajero requerida
-                </div>
-                <input
-                  type="password"
-                  maxlength="4"
-                  [(ngModel)]="pinAutorizacion"
-                  placeholder="PIN Admin (1234) o Cajero (2222)"
-                  class="w-full h-10 px-3 rounded-xl border border-rose-300 bg-white text-sm font-bold tracking-widest tabular-nums"
-                />
-              </div>
-            }
 
             <!-- Reportar nombre falso / albur (NO bloquea el teléfono) -->
             <label class="flex items-start gap-3 p-3.5 rounded-xl border border-amber-200 bg-amber-50/70 cursor-pointer">
@@ -389,7 +416,8 @@ export class KdsBoardComponent implements OnDestroy {
     XCircle,
     Printer,
     ExternalLink,
-    KeyRound,
+    Edit3,
+    Lock,
   };
 
   readonly cancelReasons = [
@@ -404,7 +432,6 @@ export class KdsBoardComponent implements OnDestroy {
   readonly canceling = signal<boolean>(false);
   cancelMotivo = 'Cliente canceló';
   reportarComoAlbur = false;
-  pinAutorizacion = '';
 
   readonly tabs: Array<{ id: 'todas' | EstadoOrden; label: string }> = [
     { id: 'todas', label: 'Todas Activas' },
@@ -474,26 +501,41 @@ export class KdsBoardComponent implements OnDestroy {
     return estado;
   }
 
+  canCancelOrder(orden: Orden): boolean {
+    const perms = this.store.currentPermisos();
+    if (orden.estado === 'pendiente') {
+      return perms.puede_cancelar_pendiente;
+    }
+    if (orden.estado === 'preparando' || orden.estado === 'lista') {
+      return perms.puede_cancelar_en_preparacion;
+    }
+    return false;
+  }
+
   async advance(orden: Orden, nextState: EstadoOrden): Promise<void> {
-    await this.store.avanzarEstadoOrden(orden.id, nextState);
-    const labels: Record<string, string> = {
-      preparando: 'en preparación',
-      lista: 'lista para entregar',
-      entregada: 'marcada como entregada',
-    };
-    const smsHint = orden.telefono ? ' · SMS y tracking actualizados' : ' · Tracking actualizado';
-    this.store.pushToast(
-      `Orden ${orden.folio} actualizada`,
-      `Comanda ${labels[nextState] ?? nextState}${smsHint}.`,
-      nextState === 'lista' || nextState === 'entregada' ? 'success' : 'warning'
-    );
+    try {
+      await this.store.avanzarEstadoOrden(orden.id, nextState);
+      const labels: Record<string, string> = {
+        preparando: 'en preparación',
+        lista: 'lista para entregar',
+        entregada: 'marcada como entregada',
+      };
+      const smsHint = orden.telefono ? ' · SMS y tracking actualizados' : ' · Tracking actualizado';
+      this.store.pushToast(
+        `Orden ${orden.folio} actualizada`,
+        `Comanda ${labels[nextState] ?? nextState}${smsHint}.`,
+        nextState === 'lista' || nextState === 'entregada' ? 'success' : 'warning'
+      );
+    } catch (err: any) {
+      this.store.pushToast('Acción no permitida para tu rol', err?.error?.detail ?? 'Sin permisos.', 'error');
+    }
   }
 
   openCancelModal(orden: Orden): void {
+    if (!this.canCancelOrder(orden)) return;
     this.cancelTarget.set(orden);
     this.cancelMotivo = 'Cliente canceló';
     this.reportarComoAlbur = false;
-    this.pinAutorizacion = '';
   }
 
   closeCancelModal(): void {
@@ -515,7 +557,6 @@ export class KdsBoardComponent implements OnDestroy {
       await this.store.avanzarEstadoOrden(ord.id, 'cancelada', {
         motivo_cancelacion: this.cancelMotivo.trim() || 'Cancelada en cocina',
         reportar_nombre_troll: this.reportarComoAlbur,
-        pin_autorizacion: this.pinAutorizacion.trim() || undefined,
       });
       const extra = this.reportarComoAlbur
         ? ` · Nombre «${ord.cliente_nombre}» reportado al filtro anti-albur.`
@@ -525,7 +566,7 @@ export class KdsBoardComponent implements OnDestroy {
       this.store.pushToast(`Comanda ${ord.folio} cancelada`, `${this.cancelMotivo}${extra}`, 'warning');
       this.closeCancelModal();
     } catch (err: any) {
-      this.store.pushToast('Autorización requerida', err?.error?.detail ?? 'No se pudo cancelar.', 'error');
+      this.store.pushToast('Acción no permitida', err?.error?.detail ?? 'No se pudo cancelar.', 'error');
     } finally {
       this.canceling.set(false);
     }

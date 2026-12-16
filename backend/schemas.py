@@ -92,6 +92,12 @@ class PermisosRol(BaseModel):
     puede_analitica: bool
     puede_menu: bool
     puede_config: bool
+    puede_modificar_orden: bool
+    puede_iniciar_preparacion: bool
+    puede_marcar_lista: bool
+    puede_entregar_orden: bool
+    puede_cancelar_pendiente: bool
+    puede_cancelar_en_preparacion: bool
     puede_cancelar_comanda: bool
     puede_corte_caja: bool
     puede_editar_precios: bool
@@ -303,6 +309,12 @@ class OrdenModificarAIRequest(BaseModel):
     quitar_productos: List[str] = []
     actualizar_notas: Optional[str] = None
     codigo_cupon: Optional[str] = None
+
+
+class OrdenModificarPOSRequest(BaseModel):
+    items: List[DetalleOrdenCreate] = Field(..., min_length=1)
+    empleado_nombre: Optional[str] = None
+    empleado_rol: Optional[str] = None
 
 
 class OrdenEstadoUpdate(BaseModel):

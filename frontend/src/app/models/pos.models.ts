@@ -51,6 +51,12 @@ export interface PermisosRol {
   puede_analitica: boolean;
   puede_menu: boolean;
   puede_config: boolean;
+  puede_modificar_orden: boolean;
+  puede_iniciar_preparacion: boolean;
+  puede_marcar_lista: boolean;
+  puede_entregar_orden: boolean;
+  puede_cancelar_pendiente: boolean;
+  puede_cancelar_en_preparacion: boolean;
   puede_cancelar_comanda: boolean;
   puede_corte_caja: boolean;
   puede_editar_precios: boolean;

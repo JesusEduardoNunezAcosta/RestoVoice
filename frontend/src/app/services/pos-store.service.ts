@@ -46,6 +46,12 @@ const DEFAULT_ADMIN_PERMS: PermisosRol = {
   puede_analitica: true,
   puede_menu: true,
   puede_config: true,
+  puede_modificar_orden: true,
+  puede_iniciar_preparacion: true,
+  puede_marcar_lista: true,
+  puede_entregar_orden: true,
+  puede_cancelar_pendiente: true,
+  puede_cancelar_en_preparacion: true,
   puede_cancelar_comanda: true,
   puede_corte_caja: true,
   puede_editar_precios: true,
@@ -71,9 +77,10 @@ export class PosStoreService {
   readonly posPrefill = signal<PosTablePrefill | null>(null);
   readonly alertaTransferenciaActiva = signal<AlertaTransferencia | null>(null);
 
-  // Modales globales v2.0 (Ticket Térmico QR, División de Cuenta, Tracking Preview, PIN Lock)
+  // Modales globales v2.0 (Ticket Térmico QR, División de Cuenta, Edición de Pedido, PIN Lock)
   readonly thermalTicketOrder = signal<Orden | null>(null);
   readonly splitBillOrder = signal<Orden | null>(null);
+  readonly editOrderTarget = signal<Orden | null>(null);
   readonly pinLockOpen = signal<boolean>(true);
   readonly currentEmpleado = signal<Empleado | null>(null);
   readonly currentPermisos = signal<PermisosRol>(DEFAULT_ADMIN_PERMS);
@@ -787,6 +794,35 @@ export class PosStoreService {
     return orden;
   }
 
+  async modificarOrdenItems(
+    ordenId: number,
+    items: Array<{ producto_id: number; cantidad: number; notas: string | null; modificadores?: ModificadorItem[] }>
+  ): Promise<Orden> {
+    const emp = this.currentEmpleado();
+    const updated = await firstValueFrom(
+      this.http.patch<Orden>(`/api/ordenes/${ordenId}/items`, {
+        items,
+        empleado_nombre: emp?.nombre ?? null,
+        empleado_rol: emp?.rol ?? null,
+      })
+    );
+    this.upsertOrden(updated);
+    await Promise.all([
+      this.loadProductos(),
+      this.loadMesas(),
+      this.loadMetricas(),
+      this.loadAnalitica(),
+      this.loadAuditoria(),
+      this.loadNotificaciones(),
+    ]);
+    this.pushToast(
+      `Pedido ${updated.folio} modificado`,
+      `Se actualizaron los platillos · Nuevo total $${updated.total.toFixed(2)} MXN.`,
+      'success'
+    );
+    return updated;
+  }
+
   async avanzarEstadoOrden(
     ordenId: number,
     estado: EstadoOrden,
@@ -934,6 +970,10 @@ export class PosStoreService {
 
   openSplitBill(orden: Orden): void {
     this.splitBillOrder.set(orden);
+  }
+
+  openEditOrder(orden: Orden): void {
+    this.editOrderTarget.set(orden);
   }
 
   openTrackingInNewTab(folio: string): void {

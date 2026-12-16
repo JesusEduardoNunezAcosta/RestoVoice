@@ -24,6 +24,7 @@ import { OrderTrackingComponent } from './components/order-tracking/order-tracki
 import { PinLoginComponent } from './components/pin-login/pin-login.component';
 import { ThermalTicketModalComponent } from './components/thermal-ticket-modal/thermal-ticket-modal.component';
 import { SplitBillModalComponent } from './components/split-bill-modal/split-bill-modal.component';
+import { EditOrderModalComponent } from './components/edit-order-modal/edit-order-modal.component';
 import { MenuManagerComponent } from './components/menu-manager/menu-manager.component';
 import { AnalyticsCashCloseComponent } from './components/analytics-cash-close/analytics-cash-close.component';
 
@@ -45,6 +46,7 @@ import { AnalyticsCashCloseComponent } from './components/analytics-cash-close/a
     PinLoginComponent,
     ThermalTicketModalComponent,
     SplitBillModalComponent,
+    EditOrderModalComponent,
     MenuManagerComponent,
     AnalyticsCashCloseComponent,
   ],
@@ -138,6 +140,9 @@ import { AnalyticsCashCloseComponent } from './components/analytics-cash-close/a
 
         <!-- Split Bill Modal -->
         <app-split-bill-modal></app-split-bill-modal>
+
+        <!-- Edit Order Items Modal (Mesero / Cajero / Admin) -->
+        <app-edit-order-modal></app-edit-order-modal>
 
         <!-- AI Call Simulator Slide-Over Drawer -->
         <app-ai-simulator-drawer></app-ai-simulator-drawer>
