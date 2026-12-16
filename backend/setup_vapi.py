@@ -113,8 +113,13 @@ def main() -> None:
         # 1. Consultar tools existentes para evitar duplicados
         existing_resp = client.get("/tool")
         existing_resp.raise_for_status()
+        existing_tools = existing_resp.json()
         existing_by_name: dict[str, dict[str, Any]] = {}
-        for t in existing_resp.json():
+        existing_end_call: dict[str, Any] | None = None
+        for t in existing_tools:
+            if t.get("type") == "endCall":
+                existing_end_call = t
+                continue
             fn_name = (t.get("function") or {}).get("name")
             if fn_name:
                 existing_by_name[fn_name] = t
@@ -151,6 +156,46 @@ def main() -> None:
                 tid = cr.json()["id"]
                 print(f"  [CREADA]      {name} -> {tid}")
                 tool_ids.append(tid)
+
+        # 1B. Registrar / actualizar tool nativa `endCall` para colgado inmediato al despedirse
+        end_call_desc = (
+            "Cuelga la llamada automáticamente de inmediato en cuanto el cliente o el asistente se despidan "
+            "(adiós, bye, hasta luego, hasta pronto, sería todo, nada más, nos vemos, gracias)."
+        )
+        end_call_msgs = [
+            {
+                "type": "request-start",
+                "content": "¡Muchas gracias por llamar a Resto Voice Bistro, hasta pronto!",
+            }
+        ]
+        try:
+            if existing_end_call:
+                ec_id = existing_end_call["id"]
+                ec_r = client.patch(
+                    f"/tool/{ec_id}",
+                    json={
+                        "function": {"name": "endCall", "description": end_call_desc},
+                        "messages": end_call_msgs,
+                    },
+                )
+                ec_r.raise_for_status()
+                print(f"  [ACTUALIZADA] endCall (colgado automático) -> {ec_id}")
+                tool_ids.append(ec_id)
+            else:
+                ec_r = client.post(
+                    "/tool",
+                    json={
+                        "type": "endCall",
+                        "function": {"name": "endCall", "description": end_call_desc},
+                        "messages": end_call_msgs,
+                    },
+                )
+                ec_r.raise_for_status()
+                ec_id = ec_r.json()["id"]
+                print(f"  [CREADA]      endCall (colgado automático) -> {ec_id}")
+                tool_ids.append(ec_id)
+        except Exception as ec_err:
+            print(f"  [AVISO]       Se usará endCallFunctionEnabled + endCallPhrases ({ec_err})")
 
         # 2. Leer asistente actual para conservar modelo, voz y transcriber
         asst_resp = client.get(f"/assistant/{args.assistant_id}")
@@ -203,15 +248,31 @@ def main() -> None:
             "name": asst.get("name") if asst.get("name") and asst.get("name") != "Riley" else "RestoVoice",
             "firstMessage": "¡Hola! Gracias por llamar a Resto Voice Bistro, ¿en qué te puedo ayudar hoy?",
             "endCallFunctionEnabled": True,
-            "endCallMessage": "Muchas gracias por llamar a Resto Voice Bistro, ¡que tengas un excelente día!",
+            "endCallMessage": "Muchas gracias por llamar a Resto Voice Bistro, ¡hasta pronto!",
             "endCallPhrases": [
                 "que tengas un excelente día",
                 "que tengas excelente día",
                 "que tenga un excelente día",
-                "hasta pronto",
+                "que tengas una excelente tarde",
+                "que tengas una excelente noche",
+                "que tengas buen día",
+                "que tengas buena tarde",
+                "que tengas buena noche",
                 "que disfrutes tu pedido",
+                "que disfrutes tus alimentos",
+                "nos vemos pronto",
+                "hasta pronto",
+                "hasta luego",
+                "adiós",
+                "adios",
+                "bye",
+                "cuídate mucho",
+                "excelente noche",
+                "excelente tarde",
+                "lindo día",
             ],
-            "silenceTimeoutSeconds": 25,
+            "silenceTimeoutSeconds": 12,
+            "maxDurationSeconds": 240,
             "stopSpeakingPlan": {
                 "numWords": 2,
                 "voiceSeconds": 0.25,
