@@ -89,7 +89,7 @@ def seed_default_config(db: Session) -> ConfiguracionRestaurante:
         return existing
 
     cfg = ConfiguracionRestaurante(
-        nombre_restaurante="RestoVoice Bistro & Grill",
+        nombre_restaurante="Burger Tank",
         direccion_completa="Av. Álvaro Obregón 185, Col. Roma Norte, Cuauhtémoc, 06700 Ciudad de México, CDMX",
         referencia_ubicacion="Frente a Plaza Río de Janeiro, a 2 cuadras de la estación de Metrobús Álvaro Obregón.",
         horarios_por_dia={

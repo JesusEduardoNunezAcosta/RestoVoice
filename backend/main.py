@@ -5318,6 +5318,7 @@ async def vapi_unified_webhook(
             "assistantOverrides": {
                 "firstMessage": first_msg,
                 "variableValues": {
+                    "nombre_restaurante": resto_hablado,
                     "cliente_nombre": raw_name if is_known else "cliente",
                     "es_recurrente": "sí" if is_known else "no",
                     "ultimo_pedido": ultimo_pedido or "ninguno",

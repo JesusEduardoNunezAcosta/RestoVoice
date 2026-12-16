@@ -58,6 +58,17 @@ def detect_ngrok_webhook() -> str:
     )
 
 
+def fetch_restaurant_name(api_origin: str) -> str:
+    for base in (api_origin, "http://127.0.0.1:8000"):
+        try:
+            r = httpx.get(f"{base}/api/configuracion", timeout=8.0)
+            r.raise_for_status()
+            name = str(r.json().get("nombre_restaurante") or "").strip()
+            if name and "restovoice" not in name.lower():
+                return name
+        except Exception:
+            pass
+    return "Burger Tank"
 def fetch_local_tool_definitions(local_api: str = "http://127.0.0.1:8000") -> list[dict[str, Any]]:
     r = httpx.get(f"{local_api}/api/ai/tools-schema", timeout=10.0)
     r.raise_for_status()
@@ -108,6 +119,8 @@ def main() -> None:
     except Exception:
         tool_defs = fetch_local_tool_definitions("http://127.0.0.1:8000")
     print(f"Herramientas cargadas desde FastAPI ({api_origin}): {len(tool_defs)}")
+    resto_name = fetch_restaurant_name(api_origin)
+    print(f"Nombre del restaurante activo: {resto_name}")
 
     with httpx.Client(base_url=VAPI_BASE, headers=headers, timeout=25.0) as client:
         # 1. Consultar tools existentes para evitar duplicados
@@ -165,7 +178,7 @@ def main() -> None:
         end_call_msgs = [
             {
                 "type": "request-start",
-                "content": "¡Muchas gracias por llamar a Resto Voice Bistro, hasta pronto!",
+                "content": f"¡Muchas gracias por llamar a {resto_name}, hasta pronto!",
             }
         ]
         try:
@@ -219,6 +232,7 @@ def main() -> None:
         model_cfg["toolIds"] = merged_ids
         model_cfg.pop("tools", None)
         if system_prompt:
+            system_prompt = system_prompt.replace("Burger Tank ({{nombre_restaurante}})", resto_name).replace("Burger Tank", resto_name)
             model_cfg["messages"] = [{"role": "system", "content": system_prompt}]
 
         # 3. Blindaje de voz TTS en español de México:
@@ -248,9 +262,9 @@ def main() -> None:
 
         patch_asst: dict[str, Any] = {
             "name": asst.get("name") if asst.get("name") and asst.get("name") != "Riley" else "RestoVoice",
-            "firstMessage": "¡Hola! Gracias por llamar a Resto Voice Bistro, ¿en qué te puedo ayudar hoy?",
+            "firstMessage": f"Hola, gracias por llamar a {resto_name}, ¿en qué te puedo ayudar hoy?",
             "endCallFunctionEnabled": True,
-            "endCallMessage": "Muchas gracias por llamar a Resto Voice Bistro, ¡hasta pronto!",
+            "endCallMessage": f"Muchas gracias por llamar a {resto_name}, ¡hasta pronto!",
             "endCallPhrases": [
                 "que tengas un excelente día",
                 "que tengas excelente día",
