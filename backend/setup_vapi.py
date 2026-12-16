@@ -229,6 +229,8 @@ def main() -> None:
             voice_cfg["language"] = "es"
         chunk_plan = dict(voice_cfg.get("chunkPlan") or {})
         chunk_plan["enabled"] = True
+        chunk_plan["minCharacters"] = 55
+        chunk_plan["punctuationBoundaries"] = [".", "!", "?", ";"]
         chunk_plan["formatPlan"] = {
             "enabled": True,
             "formattersEnabled": ["markdown", "stripAsterisk"],
@@ -275,10 +277,18 @@ def main() -> None:
             ],
             "silenceTimeoutSeconds": 12,
             "maxDurationSeconds": 240,
+            "startSpeakingPlan": {
+                "waitSeconds": 0.9,
+                "transcriptionEndpointingPlan": {
+                    "onPunctuationSeconds": 0.5,
+                    "onNoPunctuationSeconds": 1.8,
+                    "onNumberSeconds": 1.0,
+                },
+            },
             "stopSpeakingPlan": {
-                "numWords": 2,
-                "voiceSeconds": 0.25,
-                "backoffSeconds": 0.8,
+                "numWords": 3,
+                "voiceSeconds": 0.35,
+                "backoffSeconds": 1.2,
             },
             "analysisPlan": {
                 "summaryPrompt": (

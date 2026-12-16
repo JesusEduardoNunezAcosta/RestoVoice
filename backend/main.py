@@ -5262,27 +5262,27 @@ async def vapi_unified_webhook(
             prox = st["proxima_apertura_hablada"] or "en nuestro próximo horario"
             if is_known:
                 first_msg = (
-                    f"¡{st['saludo_dinamico']}, {primer_nombre}! Qué gusto escucharte en {resto_hablado}. "
+                    f"Hola, {st['saludo_dinamico'].lower()}, {primer_nombre}. Qué gusto escucharte en {resto_hablado}. "
                     f"Por el momento la cocina está cerrada y abrimos {prox}, pero con gusto te ayudo con información o una reservación."
                 )
             else:
                 first_msg = (
-                    f"{st['saludo_dinamico']}, gracias por llamar a {resto_hablado}. "
+                    f"Hola, {st['saludo_dinamico'].lower()}, gracias por llamar a {resto_hablado}. "
                     f"Por el momento la cocina está cerrada y abrimos {prox}, pero con gusto te ayudo con información o una reservación."
                 )
         else:
             if is_known and ultimo_pedido:
                 first_msg = (
-                    f"¡{st['saludo_dinamico']}, {primer_nombre}! Qué gusto escucharte de nuevo en {resto_hablado}, "
+                    f"Hola, {st['saludo_dinamico'].lower()}, {primer_nombre}. Qué gusto escucharte de nuevo en {resto_hablado}, "
                     f"¿quieres repetir tu último pedido o qué se te antoja hoy?"
                 )
             elif is_known:
                 first_msg = (
-                    f"¡{st['saludo_dinamico']}, {primer_nombre}! Qué gusto escucharte de nuevo en {resto_hablado}, "
+                    f"Hola, {st['saludo_dinamico'].lower()}, {primer_nombre}. Qué gusto escucharte de nuevo en {resto_hablado}, "
                     f"¿en qué te puedo ayudar hoy?"
                 )
             else:
-                first_msg = f"{st['saludo_dinamico']}, gracias por llamar a {resto_hablado}, ¿en qué te puedo ayudar hoy?"
+                first_msg = f"Hola, {st['saludo_dinamico'].lower()}, gracias por llamar a {resto_hablado}, ¿en qué te puedo ayudar hoy?"
 
         assistant_id = _os.getenv("VAPI_ASSISTANT_ID", "38e07627-1577-4db2-9720-dcef51398ac2").strip() or "38e07627-1577-4db2-9720-dcef51398ac2"
         return {
