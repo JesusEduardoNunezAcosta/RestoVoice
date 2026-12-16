@@ -3167,7 +3167,7 @@ def ai_cotizar_orden(body: CotizarOrdenAIRequest, db: Session = Depends(get_db))
 
 @app.get("/api/ai/clientes/{telefono}/historial")
 def ai_get_cliente_historial(telefono: str, db: Session = Depends(get_db)):
-    """Herramienta Voz IA: Memoria de cliente recurrente por número telefónico (sin bloquear nada)."""
+    """Herramienta Voz IA: Memoria de cliente recurrente por teléfono (órdenes y reservaciones, sin bloquear)."""
     key = _phone_key(telefono)
     if len(key) < 4:
         return {"es_recurrente": False, "telefono": telefono, "visitas": 0, "mensaje_saludo": None}
@@ -3180,32 +3180,59 @@ def ai_get_cliente_historial(telefono: str, db: Session = Depends(get_db)):
         .all()
     )
     matches = [o for o in ordenes if o.telefono and _phone_key(o.telefono) == key]
-    if not matches:
-        return {"es_recurrente": False, "telefono": telefono, "visitas": 0, "mensaje_saludo": None}
 
-    ultima = matches[0]
-    ultimo_items = [
-        {
-            "producto_id": d.producto_id,
-            "nombre_producto": d.producto.nombre if d.producto else "",
-            "cantidad": d.cantidad,
-            "notas": d.notas,
+    if matches:
+        ultima = matches[0]
+        ultimo_items = [
+            {
+                "producto_id": d.producto_id,
+                "nombre_producto": d.producto.nombre if d.producto else "",
+                "cantidad": d.cantidad,
+                "notas": d.notas,
+            }
+            for d in ultima.detalles
+        ]
+        resumen_ultimo = ", ".join(
+            f"{int_to_spanish(it['cantidad'], apocope=True)} {normalize_text_for_speech(it['nombre_producto'])}"
+            for it in ultimo_items
+        )
+        return {
+            "es_recurrente": True,
+            "telefono": telefono,
+            "cliente_nombre": ultima.cliente_nombre,
+            "visitas": len(matches),
+            "ultimo_folio": ultima.folio,
+            "ultimo_tipo": ultima.tipo.value,
+            "ultimo_metodo_pago": ultima.metodo_pago.value,
+            "ultimo_pedido_items": ultimo_items,
+            "resumen_ultimo_pedido": resumen_ultimo,
+            "saludo_sugerido": f"¡Hola de nuevo {ultima.cliente_nombre}! Qué gusto escucharte otra vez. ¿Deseas repetir tu último pedido de {resumen_ultimo} o pedir algo diferente hoy?",
         }
-        for d in ultima.detalles
-    ]
-    resumen_ultimo = ", ".join(f"{it['cantidad']} {it['nombre_producto']}" for it in ultimo_items)
-    return {
-        "es_recurrente": True,
-        "telefono": telefono,
-        "cliente_nombre": ultima.cliente_nombre,
-        "visitas": len(matches),
-        "ultimo_folio": ultima.folio,
-        "ultimo_tipo": ultima.tipo.value,
-        "ultimo_metodo_pago": ultima.metodo_pago.value,
-        "ultimo_pedido_items": ultimo_items,
-        "resumen_ultimo_pedido": resumen_ultimo,
-        "saludo_sugerido": f"¡Hola de nuevo {ultima.cliente_nombre}! Qué gusto escucharte otra vez. ¿Deseas repetir tu último pedido de {resumen_ultimo} o pedir algo diferente hoy?",
-    }
+
+    # También buscar en reservaciones activas/pasadas para reconocer su nombre aunque no haya pedido comida aún
+    reservas = (
+        db.query(Reservacion)
+        .filter(Reservacion.estado != EstadoReservacion.cancelada)
+        .order_by(desc(Reservacion.created_at))
+        .all()
+    )
+    res_matches = [r for r in reservas if r.telefono and _phone_key(r.telefono) == key]
+    if res_matches:
+        ult_res = res_matches[0]
+        return {
+            "es_recurrente": True,
+            "telefono": telefono,
+            "cliente_nombre": ult_res.cliente_nombre,
+            "visitas": len(res_matches),
+            "ultimo_folio": f"RES-{ult_res.id}",
+            "ultimo_tipo": "reservacion",
+            "ultimo_metodo_pago": None,
+            "ultimo_pedido_items": [],
+            "resumen_ultimo_pedido": None,
+            "saludo_sugerido": f"¡Hola de nuevo {ult_res.cliente_nombre}! Qué gusto escucharte otra vez. ¿En qué te puedo ayudar hoy?",
+        }
+
+    return {"es_recurrente": False, "telefono": telefono, "visitas": 0, "mensaje_saludo": None}
 
 
 @app.post("/api/ai/validar-cupon", response_model=ValidarCuponResponse)
@@ -5216,26 +5243,62 @@ async def vapi_unified_webhook(
     live_transcript, live_tools = _convert_vapi_messages(artifact.get("messages") or [])
     cfg = _get_or_init_config(db)
 
-    # --- 0) ASSISTANT-REQUEST (saludo dinámico según hora local de México) ---
+    # --- 0) ASSISTANT-REQUEST (saludo dinámico inmediato POR NOMBRE y hora local al contestar la llamada) ---
     if msg_type == "assistant-request":
         st = get_local_restaurant_status(cfg.horarios_por_dia or {}, cfg.zona_horaria or "America/Hermosillo")
-        first_msg = f"{st['saludo_dinamico']}, gracias por llamar a {cfg.nombre_restaurante}, ¿en qué te puedo ayudar hoy?"
-        if not st["abierto_ahora"] and not cfg.aceptar_pedidos_fuera_horario:
+        hist = ai_get_cliente_historial(caller_phone, db) if len(_digits(caller_phone)) >= 7 else {"es_recurrente": False}
+        raw_name = str(hist.get("cliente_nombre") or "").strip()
+        is_known = bool(
+            hist.get("es_recurrente")
+            and raw_name
+            and raw_name.lower() not in {"cliente telefónico", "cliente telefonico", "cliente", "undefined", "null"}
+        )
+        primer_nombre = raw_name.split()[0] if is_known else ""
+        ultimo_pedido = str(hist.get("resumen_ultimo_pedido") or "").strip()
+        resto_hablado = normalize_text_for_speech(cfg.nombre_restaurante).replace("RestoVoice", "Resto Voice").replace(" & ", " y ")
+
+        abierto_o_demo = bool(st["abierto_ahora"] or cfg.aceptar_pedidos_fuera_horario)
+        if not abierto_o_demo:
             prox = st["proxima_apertura_hablada"] or "en nuestro próximo horario"
-            first_msg = (
-                f"{st['saludo_dinamico']}, gracias por llamar a {cfg.nombre_restaurante}. "
-                f"Por el momento la cocina está cerrada y abrimos {prox}, pero con gusto te ayudo con información o una reservación."
-            )
+            if is_known:
+                first_msg = (
+                    f"¡{st['saludo_dinamico']}, {primer_nombre}! Qué gusto escucharte en {resto_hablado}. "
+                    f"Por el momento la cocina está cerrada y abrimos {prox}, pero con gusto te ayudo con información o una reservación."
+                )
+            else:
+                first_msg = (
+                    f"{st['saludo_dinamico']}, gracias por llamar a {resto_hablado}. "
+                    f"Por el momento la cocina está cerrada y abrimos {prox}, pero con gusto te ayudo con información o una reservación."
+                )
+        else:
+            if is_known and ultimo_pedido:
+                first_msg = (
+                    f"¡{st['saludo_dinamico']}, {primer_nombre}! Qué gusto escucharte de nuevo en {resto_hablado}, "
+                    f"¿quieres repetir tu último pedido o qué se te antoja hoy?"
+                )
+            elif is_known:
+                first_msg = (
+                    f"¡{st['saludo_dinamico']}, {primer_nombre}! Qué gusto escucharte de nuevo en {resto_hablado}, "
+                    f"¿en qué te puedo ayudar hoy?"
+                )
+            else:
+                first_msg = f"{st['saludo_dinamico']}, gracias por llamar a {resto_hablado}, ¿en qué te puedo ayudar hoy?"
+
+        assistant_id = _os.getenv("VAPI_ASSISTANT_ID", "38e07627-1577-4db2-9720-dcef51398ac2").strip() or "38e07627-1577-4db2-9720-dcef51398ac2"
         return {
+            "assistantId": assistant_id,
             "assistantOverrides": {
                 "firstMessage": first_msg,
                 "variableValues": {
+                    "cliente_nombre": raw_name if is_known else "cliente",
+                    "es_recurrente": "sí" if is_known else "no",
+                    "ultimo_pedido": ultimo_pedido or "ninguno",
                     "saludo_dinamico": st["saludo_dinamico"],
                     "abierto_ahora": "sí" if st["abierto_ahora"] else "no",
                     "hora_local_hablada": st["hora_local_hablada"],
                     "horario_hoy_hablado": st["horario_hoy_hablado"],
                 },
-            }
+            },
         }
 
     # --- A) REPORTE FINAL DE LLAMADA (guarda conversación, resumen, sentimiento y grabación) ---

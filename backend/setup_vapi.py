@@ -320,6 +320,31 @@ def main() -> None:
             f"'{upd.json().get('name')}' ({args.assistant_id})."
         )
 
+        # 4. Configurar el/los números telefónicos en modo `assistant-request` para saludo inmediato POR NOMBRE
+        try:
+            pn_resp = client.get("/phone-number")
+            pn_resp.raise_for_status()
+            for pn in pn_resp.json():
+                pn_id = pn.get("id")
+                pn_num = pn.get("number") or pn_id
+                pn_asst = pn.get("assistantId")
+                pn_srv = (pn.get("server") or {}).get("url") or pn.get("serverUrl") or ""
+                if pn_id and (pn_asst == args.assistant_id or pn_srv == webhook_url or pn_asst is None):
+                    p_upd = client.patch(
+                        f"/phone-number/{pn_id}",
+                        json={
+                            "assistantId": None,
+                            "server": {
+                                "url": webhook_url,
+                                "timeoutSeconds": 20,
+                            },
+                        },
+                    )
+                    p_upd.raise_for_status()
+                    print(f"  [TELÉFONO]    {pn_num} -> saludo dinámico inmediato por nombre (assistant-request) activado.")
+        except Exception as pn_err:
+            print(f"  [AVISO]       No se pudo actualizar automáticamente el número telefónico ({pn_err}).")
+
 
 if __name__ == "__main__":
     main()
