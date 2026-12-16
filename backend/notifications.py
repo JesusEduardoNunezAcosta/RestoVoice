@@ -3,6 +3,7 @@ Servicio modular de notificaciones WhatsApp / SMS (Twilio Ready) para RestoVoice
 - Si TWILIO_ACCOUNT_SID y TWILIO_AUTH_TOKEN están configurados, envía mensajes reales vía Twilio.
 - Si no hay credenciales, opera automáticamente en modo simulación: imprime el detalle en consola
   y guarda el registro en `notificaciones_enviadas` actualizando el flag `whatsapp_enviado=True`.
+- Incluye enlaces públicos de seguimiento en vivo (`/seguimiento/ORD-XXX`) y recordatorios 1h antes de reservaciones.
 """
 
 from __future__ import annotations
@@ -27,10 +28,8 @@ def _normalize_e164(phone: str, for_whatsapp: bool = False) -> str:
     if not cleaned:
         return "+525500000000"
     digits = cleaned.lstrip("+")
-    # 10 dígitos locales de México -> +52XXXXXXXXXX (formato E.164 exacto de Twilio)
     if len(digits) == 10:
         return f"+52{digits}"
-    # Si viene con +521 + 10 dígitos, normalizar a +52 + 10 dígitos
     if digits.startswith("521") and len(digits) == 13:
         return f"+52{digits[3:]}"
     return f"+{digits}"
@@ -49,6 +48,7 @@ class NotificationService:
         self.meta_test_recipient = os.getenv("META_TEST_RECIPIENT", "").strip()
         self.callmebot_phone = os.getenv("CALLMEBOT_PHONE", "").strip()
         self.callmebot_apikey = os.getenv("CALLMEBOT_APIKEY", "").strip()
+        self.public_base_url = os.getenv("PUBLIC_BASE_URL", "https://restovoice-ai-pos.onrender.com").strip().rstrip("/")
 
     @property
     def is_meta_enabled(self) -> bool:
@@ -62,10 +62,13 @@ class NotificationService:
     def is_live_enabled(self) -> bool:
         return bool(self.is_meta_enabled or self.is_callmebot_enabled or (self.account_sid and self.auth_token))
 
+    def build_tracking_url(self, folio: str, base_url: Optional[str] = None) -> str:
+        origin = (base_url or self.public_base_url or "https://restovoice-ai-pos.onrender.com").strip().rstrip("/")
+        return f"{origin}/seguimiento/{folio}"
+
     def _send_via_meta_cloud(self, to_e164: str, body: str) -> tuple[str, str, Optional[str], str]:
         import httpx
 
-        # Si hay numero de prueba fijo configurado para demo (Meta sandbox solo permite numeros en lista blanca), usarlo si el destino no coincide
         target_raw = self.meta_test_recipient or to_e164
         digits = re.sub(r"\D", "", target_raw)
         if len(digits) == 10:
@@ -106,7 +109,6 @@ class NotificationService:
         raise RuntimeError(f"CallMeBot error: {r.text[:200]}")
 
     def _send_via_twilio(self, to_e164: str, body: str, prefer_whatsapp: bool = True) -> tuple[str, str, Optional[str], str]:
-        """Retorna (canal, estado, provider_sid, modo)."""
         if self.is_meta_enabled and prefer_whatsapp:
             try:
                 return self._send_via_meta_cloud(to_e164, body)
@@ -122,7 +124,7 @@ class NotificationService:
                 print(f"[RestoVoice CallMeBot FALLBACK] Error ({exc}).")
 
         if not (self.account_sid and self.auth_token):
-            canal = "whatsapp" if prefer_whatsapp else "sms"
+            canal = "sms" if not prefer_whatsapp else "whatsapp"
             print(
                 f"\n[RestoVoice WhatsApp/SMS SIMULACIÓN] -> {canal.upper()} a {to_e164}\n"
                 f"  Mensaje: {body}\n"
@@ -135,7 +137,6 @@ class NotificationService:
             client = Client(self.account_sid, self.auth_token)
             target_sms_to = _normalize_e164(self.twilio_test_recipient or to_e164, for_whatsapp=False)
 
-            # Si SMS está configurado (incluyendo Twilio Trial con plantilla), priorizar SMS confiable
             if self.sms_from:
                 sms_body = self.twilio_trial_sms_template or body
                 try:
@@ -188,7 +189,6 @@ class NotificationService:
             )
             db.add(notif)
 
-            # Sincronizar insignia whatsapp_enviado en Reservación / Orden / Llamada relacionada
             if referencia_id:
                 if referencia_id.startswith("RES-"):
                     try:
@@ -245,6 +245,31 @@ class NotificationService:
             mensaje=mensaje,
         )
 
+    def send_reservation_reminder(
+        self,
+        *,
+        referencia_id: str,
+        cliente_nombre: str,
+        telefono: str,
+        fecha_hora_legible: str,
+        personas: int,
+        mesa_numero: Optional[int],
+        restaurante: str = "RestoVoice Bistro",
+    ) -> dict:
+        mesa_txt = f"Mesa {mesa_numero}" if mesa_numero else "tu mesa reservada"
+        mensaje = (
+            f"Recordatorio {restaurante}: Hola {cliente_nombre}, te esperamos en ~1 hora ({fecha_hora_legible}) "
+            f"para tu reservación {referencia_id} de {personas} personas en {mesa_txt}. "
+            "Si necesitas cambiar o cancelar, llámanos en cualquier momento."
+        )
+        return self.dispatch_and_record(
+            telefono=telefono,
+            evento="reservacion_recordatorio",
+            referencia_id=referencia_id,
+            mensaje=mensaje,
+            prefer_whatsapp=False,
+        )
+
     def send_reservation_cancellation(
         self,
         *,
@@ -274,11 +299,13 @@ class NotificationService:
         resumen_items: str,
         total: float,
         restaurante: str = "RestoVoice Bistro",
+        tracking_url: Optional[str] = None,
     ) -> dict:
         modalidad = "para recoger en barra" if tipo == "recoger" else ("a domicilio" if tipo == "domicilio" else "en mesa")
+        link = tracking_url or self.build_tracking_url(folio)
         mensaje = (
             f"¡Gracias {cliente_nombre}! Tu pedido {folio} ({modalidad}) en {restaurante} ya está en cocina: "
-            f"{resumen_items}. Total con IVA: ${total:.2f} MXN."
+            f"{resumen_items}. Total: ${total:.2f} MXN. Sigue tu pedido en vivo: {link}"
         )
         return self.dispatch_and_record(
             telefono=telefono,
@@ -297,17 +324,20 @@ class NotificationService:
         tipo: str,
         restaurante: str = "RestoVoice Bistro",
         motivo: Optional[str] = None,
+        tracking_url: Optional[str] = None,
     ) -> dict:
         entrega_txt = "recoger en barra" if tipo == "recoger" else ("entrega a domicilio" if tipo == "domicilio" else "servir en tu mesa")
+        link = tracking_url or self.build_tracking_url(folio)
         if estado == "preparando":
             mensaje = (
                 f"Hola {cliente_nombre}, tu pedido {folio} en {restaurante} ya está EN PREPARACIÓN en cocina. "
-                "Te avisaremos en cuanto esté listo."
+                f"Seguimiento en vivo: {link}"
             )
             evento = "orden_preparando"
         elif estado == "lista":
             mensaje = (
-                f"¡Buenas noticias {cliente_nombre}! Tu pedido {folio} en {restaurante} ya está LISTO para {entrega_txt}."
+                f"¡Buenas noticias {cliente_nombre}! Tu pedido {folio} en {restaurante} ya está LISTO para {entrega_txt}. "
+                f"Detalle: {link}"
             )
             evento = "orden_lista"
         elif estado == "entregada":
@@ -322,8 +352,14 @@ class NotificationService:
                 "Si necesitas ayuda, contáctanos."
             )
             evento = "orden_cancelada"
+        elif estado == "modificada":
+            mensaje = (
+                f"Hola {cliente_nombre}, actualizamos tu pedido {folio} en {restaurante}. "
+                f"Revisa el nuevo detalle y total en vivo: {link}"
+            )
+            evento = "orden_modificada"
         else:
-            mensaje = f"Actualización de tu pedido {folio} en {restaurante}: estado {estado}."
+            mensaje = f"Actualización de tu pedido {folio} en {restaurante}: estado {estado}. {link}"
             evento = f"orden_{estado}"
 
         return self.dispatch_and_record(

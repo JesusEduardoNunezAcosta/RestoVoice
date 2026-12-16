@@ -3,6 +3,7 @@ import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import {
   Banknote,
+  BellRing,
   CalendarClock,
   CheckCircle2,
   CreditCard,
@@ -12,7 +13,9 @@ import {
   MessageCircle,
   PhoneCall,
   Plus,
+  Printer,
   ShoppingBag,
+  Split,
   UserCheck,
   Users,
   X,
@@ -143,14 +146,25 @@ import { Mesa, MetodoPago, Orden, Reservacion } from '../../models/pos.models';
                 {{ store.reservacionesActivas().length }} reservaciones activas
               </p>
             </div>
-            <button
-              type="button"
-              (click)="openNewResModal(null)"
-              class="min-h-[40px] px-3 rounded-xl bg-[#18181B] hover:bg-zinc-800 text-white text-xs font-semibold flex items-center gap-1.5 active:scale-[0.98]"
-            >
-              <lucide-icon [img]="icons.Plus" class="w-3.5 h-3.5"></lucide-icon>
-              Nueva
-            </button>
+            <div class="flex items-center gap-1.5">
+              <button
+                type="button"
+                (click)="store.ejecutarRecordatoriosReservaciones()"
+                title="Enviar recordatorios SMS a citas en la próxima hora"
+                class="min-h-[40px] px-2.5 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-bold flex items-center gap-1 active:scale-[0.98]"
+              >
+                <lucide-icon [img]="icons.BellRing" class="w-3.5 h-3.5"></lucide-icon>
+                <span class="hidden sm:inline">Recordar 1h</span>
+              </button>
+              <button
+                type="button"
+                (click)="openNewResModal(null)"
+                class="min-h-[40px] px-3 rounded-xl bg-[#18181B] hover:bg-zinc-800 text-white text-xs font-semibold flex items-center gap-1.5 active:scale-[0.98]"
+              >
+                <lucide-icon [img]="icons.Plus" class="w-3.5 h-3.5"></lucide-icon>
+                Nueva
+              </button>
+            </div>
           </div>
 
           <div class="divide-y divide-slate-100 max-h-[calc(100vh-200px)] overflow-y-auto">
@@ -185,11 +199,20 @@ import { Mesa, MetodoPago, Orden, Reservacion } from '../../models/pos.models';
                         }
                         @if (res.whatsapp_enviado) {
                           <span
-                            title="Confirmación enviada vía WhatsApp/SMS"
+                            title="Confirmación enviada vía SMS/WhatsApp"
                             class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200"
                           >
                             <lucide-icon [img]="icons.MessageCircle" class="w-2.5 h-2.5"></lucide-icon>
-                            WhatsApp Enviado
+                            Confirmado
+                          </span>
+                        }
+                        @if (res.recordatorio_enviado) {
+                          <span
+                            title="Recordatorio SMS 1h enviado"
+                            class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200"
+                          >
+                            <lucide-icon [img]="icons.BellRing" class="w-2.5 h-2.5"></lucide-icon>
+                            Recordatorio SMS
                           </span>
                         }
                       </div>
@@ -222,20 +245,30 @@ import { Mesa, MetodoPago, Orden, Reservacion } from '../../models/pos.models';
                   }
 
                   @if (res.estado === 'confirmada') {
-                    <div class="flex items-center gap-2 pt-1">
+                    <div class="flex flex-wrap items-center gap-1.5 pt-1">
                       <button
                         type="button"
                         (click)="sentar(res)"
-                        class="flex-1 min-h-[42px] px-3 rounded-xl bg-[#18181B] hover:bg-zinc-800 text-white text-xs font-bold flex items-center justify-center gap-1.5 active:scale-[0.98]"
+                        class="flex-1 min-h-[40px] px-3 rounded-xl bg-[#18181B] hover:bg-zinc-800 text-white text-xs font-bold flex items-center justify-center gap-1.5 active:scale-[0.98]"
                       >
                         <lucide-icon [img]="icons.UserCheck" class="w-3.5 h-3.5"></lucide-icon>
-                        Sentar Cliente (Abrir Mesa)
+                        Sentar Cliente
                       </button>
+                      @if (!res.recordatorio_enviado) {
+                        <button
+                          type="button"
+                          (click)="store.enviarRecordatorioIndividual(res.id)"
+                          title="Enviar recordatorio SMS ahora"
+                          class="min-h-[40px] px-2.5 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold flex items-center gap-1"
+                        >
+                          <lucide-icon [img]="icons.BellRing" class="w-3.5 h-3.5"></lucide-icon>
+                        </button>
+                      }
                       <button
                         type="button"
                         (click)="cancelar(res)"
                         title="Cancelar reservación"
-                        class="min-h-[42px] px-3 rounded-xl border border-slate-200 hover:bg-rose-50 hover:border-rose-200 hover:text-rose-700 text-slate-500 text-xs font-semibold active:scale-[0.98]"
+                        class="min-h-[40px] px-3 rounded-xl border border-slate-200 hover:bg-rose-50 hover:border-rose-200 hover:text-rose-700 text-slate-500 text-xs font-semibold active:scale-[0.98]"
                       >
                         Cancelar
                       </button>
@@ -312,6 +345,42 @@ import { Mesa, MetodoPago, Orden, Reservacion } from '../../models/pos.models';
                     }
                   </div>
 
+                  <!-- Propina opcional al cobrar mesa -->
+                  <div class="flex items-center justify-between gap-2 text-xs">
+                    <span class="font-semibold text-slate-600">Propina sugerida:</span>
+                    <div class="flex items-center gap-1">
+                      @for (pct of [0, 10, 15]; track pct) {
+                        <button
+                          type="button"
+                          (click)="cobroTipPct.set(pct)"
+                          class="px-2.5 py-1 rounded-lg border font-bold tabular-nums"
+                          [ngClass]="cobroTipPct() === pct ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-slate-50 text-slate-700 border-slate-200'"
+                        >
+                          {{ pct }}%
+                        </button>
+                      }
+                    </div>
+                  </div>
+
+                  <div class="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      (click)="openSplit(ord)"
+                      class="min-h-[42px] rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-xs font-bold flex items-center justify-center gap-1.5"
+                    >
+                      <lucide-icon [img]="icons.Split" class="w-4 h-4"></lucide-icon>
+                      Dividir Cuenta
+                    </button>
+                    <button
+                      type="button"
+                      (click)="openTicket(ord)"
+                      class="min-h-[42px] rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-bold flex items-center justify-center gap-1.5"
+                    >
+                      <lucide-icon [img]="icons.Printer" class="w-4 h-4"></lucide-icon>
+                      Ticket QR
+                    </button>
+                  </div>
+
                   <div class="flex flex-col gap-2 pt-1">
                     <button
                       type="button"
@@ -319,7 +388,7 @@ import { Mesa, MetodoPago, Orden, Reservacion } from '../../models/pos.models';
                       class="tactile-btn w-full rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold flex items-center justify-center gap-2"
                     >
                       <lucide-icon [img]="icons.CheckCircle2" class="w-4 h-4"></lucide-icon>
-                      Cobrar {{ ord.total | currency : 'MXN' : 'symbol-narrow' : '1.2-2' }} y Liberar Mesa
+                      Cobrar {{ totalConPropina(ord) | currency : 'MXN' : 'symbol-narrow' : '1.2-2' }} y Liberar Mesa
                     </button>
                     <button
                       type="button"
@@ -478,12 +547,16 @@ export class TablesReservationsComponent {
     Banknote,
     CreditCard,
     Landmark,
+    BellRing,
+    Split,
+    Printer,
   };
 
   readonly selectedZone = signal<string>('Todas');
   readonly selectedMesaModal = signal<Mesa | null>(null);
   readonly newResModalOpen = signal<boolean>(false);
   readonly cobroMetodo = signal<MetodoPago>('tarjeta');
+  readonly cobroTipPct = signal<number>(0);
 
   resNombre = '';
   resTelefono = '+52 55 ';
@@ -572,9 +645,27 @@ export class TablesReservationsComponent {
     }
   }
 
-  async cobrarYLiberar(orden: Orden): Promise<void> {
-    await this.store.cobrarOrden(orden.id, this.cobroMetodo());
+  totalConPropina(orden: Orden): number {
+    const tip = Math.round(orden.subtotal * (this.cobroTipPct() / 100) * 100) / 100;
+    return Math.round((orden.total + tip) * 100) / 100;
+  }
+
+  openSplit(orden: Orden): void {
     this.closeModals();
+    this.store.openSplitBill(orden);
+  }
+
+  openTicket(orden: Orden): void {
+    this.closeModals();
+    this.store.openThermalTicket(orden);
+  }
+
+  async cobrarYLiberar(orden: Orden): Promise<void> {
+    const tip = Math.round(orden.subtotal * (this.cobroTipPct() / 100) * 100) / 100;
+    const updated = await this.store.cobrarOrden(orden.id, this.cobroMetodo(), { propina: tip });
+    this.cobroTipPct.set(0);
+    this.closeModals();
+    this.store.openThermalTicket(updated);
   }
 
   async sentar(res: Reservacion): Promise<void> {

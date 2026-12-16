@@ -1,6 +1,7 @@
-import { Component, inject } from '@angular/core';
+import { Component, computed, inject } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import {
+  BarChart3,
   ChefHat,
   Code2,
   LayoutGrid,
@@ -11,6 +12,7 @@ import {
   Settings,
   ShoppingBag,
   Sparkles,
+  UtensilsCrossed,
 } from 'lucide-angular';
 import { PosStoreService } from '../../services/pos-store.service';
 import { ActiveView } from '../../models/pos.models';
@@ -21,7 +23,7 @@ import { ActiveView } from '../../models/pos.models';
   imports: [CommonModule, LucideAngularModule],
   template: `
     <aside
-      class="fixed inset-y-0 left-0 z-30 flex flex-col bg-[#0F172A] text-slate-200 border-r border-slate-800/80 transition-all duration-200 select-none"
+      class="fixed inset-y-0 left-0 z-30 flex flex-col bg-[#0F172A] text-slate-200 border-r border-slate-800/80 transition-all duration-200 select-none no-print"
       [class.w-[240px]]="store.sidebarExpanded()"
       [class.w-[72px]]="!store.sidebarExpanded()"
     >
@@ -34,15 +36,15 @@ import { ActiveView } from '../../models/pos.models';
           @if (store.sidebarExpanded()) {
             <div class="leading-tight truncate">
               <div class="font-bold text-white tracking-tight text-[15px]">RestoVoice</div>
-              <div class="text-[11px] font-medium text-indigo-300/90">AI + POS System</div>
+              <div class="text-[11px] font-medium text-indigo-300/90">AI + POS v2.0</div>
             </div>
           }
         </div>
       </div>
 
-      <!-- Navigation -->
+      <!-- Role-Filtered Navigation -->
       <nav class="flex-1 py-4 px-2.5 space-y-1.5 overflow-y-auto">
-        @for (item of navItems; track item.id) {
+        @for (item of visibleNavItems(); track item.id) {
           <button
             type="button"
             (click)="selectView(item.id)"
@@ -86,18 +88,20 @@ import { ActiveView } from '../../models/pos.models';
 
       <!-- Bottom Tools & Collapse Toggle -->
       <div class="p-2.5 border-t border-slate-800/80 space-y-1.5">
-        <button
-          type="button"
-          (click)="store.toolsModalOpen.set(true)"
-          title="Ver JSON Schema OpenAI / Vapi / Retell"
-          class="w-full min-h-[44px] flex items-center gap-3 px-3 rounded-xl text-xs font-medium text-indigo-300 hover:bg-indigo-500/10 transition-all active:scale-[0.98]"
-          [class.justify-center]="!store.sidebarExpanded()"
-        >
-          <lucide-icon [img]="icons.Code2" class="w-4 h-4 shrink-0"></lucide-icon>
-          @if (store.sidebarExpanded()) {
-            <span class="truncate">API Tools Schema</span>
-          }
-        </button>
+        @if (store.currentPermisos().puede_config || store.currentPermisos().puede_llamadas) {
+          <button
+            type="button"
+            (click)="store.toolsModalOpen.set(true)"
+            title="Ver JSON Schema OpenAI / Vapi / Retell (12 Tools)"
+            class="w-full min-h-[44px] flex items-center gap-3 px-3 rounded-xl text-xs font-medium text-indigo-300 hover:bg-indigo-500/10 transition-all active:scale-[0.98]"
+            [class.justify-center]="!store.sidebarExpanded()"
+          >
+            <lucide-icon [img]="icons.Code2" class="w-4 h-4 shrink-0"></lucide-icon>
+            @if (store.sidebarExpanded()) {
+              <span class="truncate">API Tools (12)</span>
+            }
+          </button>
+        }
 
         <button
           type="button"
@@ -131,9 +135,15 @@ export class SidebarComponent {
     { id: 'pos', label: 'Terminal POS', icon: ShoppingBag },
     { id: 'kds', label: 'Monitor Cocina', icon: ChefHat },
     { id: 'mesas', label: 'Mesas y Reservas', icon: LayoutGrid },
+    { id: 'analitica', label: 'Analítica y Corte', icon: BarChart3 },
+    { id: 'menu', label: 'Menú y Stock', icon: UtensilsCrossed },
     { id: 'llamadas', label: 'Llamadas IA', icon: PhoneCall },
-    { id: 'config', label: 'Configuración FAQ', icon: Settings },
+    { id: 'config', label: 'Configuración', icon: Settings },
   ];
+
+  readonly visibleNavItems = computed(() =>
+    this.navItems.filter((item) => this.store.canAccessView(item.id))
+  );
 
   selectView(view: ActiveView): void {
     this.store.activeView.set(view);

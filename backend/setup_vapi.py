@@ -1,5 +1,5 @@
-"""
-Script automático para registrar las 9 Tools de RestoVoice en Vapi.ai y vincularlas al asistente.
+r"""
+Script automático para registrar las 12 Tools de RestoVoice en Vapi.ai y vincularlas al asistente.
 Uso:
     $env:VAPI_API_KEY="tu_private_api_key"
     .\.venv\Scripts\python.exe setup_vapi.py
@@ -47,7 +47,7 @@ def fetch_local_tool_definitions(local_api: str = "http://127.0.0.1:8000") -> li
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Crea y vincula las 9 Tools de RestoVoice en Vapi.ai.")
+    parser = argparse.ArgumentParser(description="Crea y vincula las 12 Tools de RestoVoice en Vapi.ai.")
     parser.add_argument("--api-key", default=os.getenv("VAPI_API_KEY", "").strip(), help="Vapi Private API Key")
     parser.add_argument("--assistant-id", default=os.getenv("VAPI_ASSISTANT_ID", DEFAULT_ASSISTANT_ID).strip())
     parser.add_argument("--webhook-url", default=os.getenv("VAPI_WEBHOOK_URL", "").strip())

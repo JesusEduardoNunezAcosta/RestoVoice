@@ -6,10 +6,13 @@ import {
   CheckCircle2,
   ChefHat,
   Clock,
+  ExternalLink,
   Flame,
+  KeyRound,
   LucideAngularModule,
   Monitor,
   PhoneCall,
+  Printer,
   ShieldAlert,
   Store,
   Truck,
@@ -34,7 +37,7 @@ import { EstadoOrden, Orden } from '../../models/pos.models';
             Monitor de Cocina (KDS)
           </h1>
           <p class="text-xs text-slate-500 mt-0.5">
-            Comandas ordenadas por tiempo de espera · Borde ámbar a los 10 min, rojo urgente a los 15 min
+            Cada cambio de estado actualiza el seguimiento en vivo y envía SMS al cliente · Borde ámbar ≥10 min, rojo ≥15 min
           </p>
         </div>
 
@@ -69,7 +72,7 @@ import { EstadoOrden, Orden } from '../../models/pos.models';
           </div>
           <h3 class="text-base font-bold text-slate-900">Cocina al día</h3>
           <p class="text-xs text-slate-500 mt-1 max-w-sm">
-            No hay comandas activas en esta vista. Usa la Terminal POS o el botón “Simular Llamada IA” para generar un pedido en tiempo real.
+            No hay comandas activas en esta vista. Usa la Terminal POS o “Simular Llamada IA” para generar un pedido en tiempo real.
           </p>
         </div>
       } @else {
@@ -84,7 +87,7 @@ import { EstadoOrden, Orden } from '../../models/pos.models';
             >
               <!-- Card Top Header -->
               <div>
-                <div class="px-4 py-3.5 border-b border-slate-100 flex items-center justify-between gap-2 bg-slate-50/70">
+                <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2 bg-slate-50/70">
                   <div class="flex items-center gap-2 min-w-0">
                     <span class="tabular-nums text-lg font-extrabold text-slate-950 tracking-tight">
                       #{{ orden.folio.replace('ORD-', '') }}
@@ -92,13 +95,31 @@ import { EstadoOrden, Orden } from '../../models/pos.models';
                     <span class="text-xs font-medium text-slate-400">{{ orden.folio }}</span>
                   </div>
 
-                  <!-- Live Elapsed Timer -->
-                  <div
-                    class="tabular-nums inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold border"
-                    [ngClass]="timerBadgeClass(orden)"
-                  >
-                    <lucide-icon [img]="icons.Clock" class="w-3.5 h-3.5"></lucide-icon>
-                    {{ formatElapsed(orden.created_at) }}
+                  <div class="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      (click)="store.openThermalTicket(orden)"
+                      title="Imprimir Ticket Térmico QR"
+                      class="w-7 h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 flex items-center justify-center text-slate-600"
+                    >
+                      <lucide-icon [img]="icons.Printer" class="w-3.5 h-3.5"></lucide-icon>
+                    </button>
+                    <button
+                      type="button"
+                      (click)="store.openTrackingInNewTab(orden.folio)"
+                      title="Abrir vista pública de seguimiento en vivo"
+                      class="w-7 h-7 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 flex items-center justify-center text-indigo-700"
+                    >
+                      <lucide-icon [img]="icons.ExternalLink" class="w-3.5 h-3.5"></lucide-icon>
+                    </button>
+                    <!-- Live Elapsed Timer -->
+                    <div
+                      class="tabular-nums inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-bold border"
+                      [ngClass]="timerBadgeClass(orden)"
+                    >
+                      <lucide-icon [img]="icons.Clock" class="w-3.5 h-3.5"></lucide-icon>
+                      {{ formatElapsed(orden.created_at) }}
+                    </div>
                   </div>
                 </div>
 
@@ -144,6 +165,11 @@ import { EstadoOrden, Orden } from '../../models/pos.models';
                 <div class="px-4 pb-3 border-b border-slate-100 flex items-center justify-between gap-2 text-xs text-slate-600">
                   <span class="font-semibold text-slate-800 truncate">{{ orden.cliente_nombre }}</span>
                   <div class="flex items-center gap-1.5 shrink-0">
+                    @if (orden.codigo_cupon) {
+                      <span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold">
+                        {{ orden.codigo_cupon }}
+                      </span>
+                    }
                     @if (orden.metodo_pago && orden.metodo_pago !== 'pendiente') {
                       <span class="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold capitalize">
                         {{ orden.metodo_pago }}
@@ -155,7 +181,7 @@ import { EstadoOrden, Orden } from '../../models/pos.models';
                   </div>
                 </div>
 
-                <!-- Items & Kitchen Notes -->
+                <!-- Items, Modificadores & Kitchen Notes -->
                 <div class="p-4 space-y-2.5">
                   @for (det of orden.detalles; track det.id) {
                     <div class="space-y-1.5">
@@ -169,6 +195,15 @@ import { EstadoOrden, Orden } from '../../models/pos.models';
                           <div class="text-sm font-bold text-slate-900 leading-snug">
                             {{ det.producto_nombre }}
                           </div>
+                          @if (det.modificadores && det.modificadores.length > 0) {
+                            <div class="flex flex-wrap gap-1 mt-1">
+                              @for (m of det.modificadores; track m.nombre) {
+                                <span class="px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200/80 text-[10px] font-bold text-indigo-800">
+                                  + {{ m.nombre }}
+                                </span>
+                              }
+                            </div>
+                          }
                         </div>
                       </div>
 
@@ -232,7 +267,7 @@ import { EstadoOrden, Orden } from '../../models/pos.models';
       }
     </div>
 
-    <!-- MODAL DE CANCELACIÓN Y REPORTE DE ALBUR / SPAM -->
+    <!-- MODAL DE CANCELACIÓN, AUTORIZACIÓN PIN Y REPORTE DE ALBUR / SPAM -->
     @if (cancelTarget(); as ord) {
       <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
         <div class="fixed inset-0 bg-slate-900/50 backdrop-blur-[2px]" (click)="closeCancelModal()"></div>
@@ -273,9 +308,26 @@ import { EstadoOrden, Orden } from '../../models/pos.models';
                 type="text"
                 [(ngModel)]="cancelMotivo"
                 placeholder="Motivo personalizado..."
-                class="w-full h-10 mt-2.5 px-3 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/20"
+                class="w-full h-10 mt-2.5 px-3 rounded-xl border border-slate-200 text-sm focus:outline-none"
               />
             </div>
+
+            <!-- PIN de autorización si el rol actual no tiene permiso de cancelar -->
+            @if (!store.currentPermisos().puede_cancelar_comanda) {
+              <div class="p-3.5 rounded-xl bg-rose-50 border border-rose-200 space-y-2">
+                <div class="text-xs font-bold text-rose-900 flex items-center gap-1.5">
+                  <lucide-icon [img]="icons.KeyRound" class="w-3.5 h-3.5 text-rose-600"></lucide-icon>
+                  Autorización de Encargado / Cajero requerida
+                </div>
+                <input
+                  type="password"
+                  maxlength="4"
+                  [(ngModel)]="pinAutorizacion"
+                  placeholder="PIN Admin (1234) o Cajero (2222)"
+                  class="w-full h-10 px-3 rounded-xl border border-rose-300 bg-white text-sm font-bold tracking-widest tabular-nums"
+                />
+              </div>
+            }
 
             <!-- Reportar nombre falso / albur (NO bloquea el teléfono) -->
             <label class="flex items-start gap-3 p-3.5 rounded-xl border border-amber-200 bg-amber-50/70 cursor-pointer">
@@ -290,7 +342,7 @@ import { EstadoOrden, Orden } from '../../models/pos.models';
                   Reportar «{{ ord.cliente_nombre }}» como nombre falso / albur
                 </div>
                 <p class="text-amber-800 mt-0.5 leading-relaxed">
-                  Se agregará al dataset anti-troll para rechazar futuras órdenes con ese nombre (sin bloquear el teléfono).
+                  Se agregará al dataset anti-troll para rechazar futuras órdenes con ese nombre (sin bloquear el teléfono). El stock de porciones se devolverá automáticamente.
                 </p>
               </div>
             </label>
@@ -335,6 +387,9 @@ export class KdsBoardComponent implements OnDestroy {
     ShieldAlert,
     X,
     XCircle,
+    Printer,
+    ExternalLink,
+    KeyRound,
   };
 
   readonly cancelReasons = [
@@ -349,6 +404,7 @@ export class KdsBoardComponent implements OnDestroy {
   readonly canceling = signal<boolean>(false);
   cancelMotivo = 'Cliente canceló';
   reportarComoAlbur = false;
+  pinAutorizacion = '';
 
   readonly tabs: Array<{ id: 'todas' | EstadoOrden; label: string }> = [
     { id: 'todas', label: 'Todas Activas' },
@@ -425,7 +481,7 @@ export class KdsBoardComponent implements OnDestroy {
       lista: 'lista para entregar',
       entregada: 'marcada como entregada',
     };
-    const smsHint = orden.telefono ? ' · SMS de seguimiento enviado' : '';
+    const smsHint = orden.telefono ? ' · SMS y tracking actualizados' : ' · Tracking actualizado';
     this.store.pushToast(
       `Orden ${orden.folio} actualizada`,
       `Comanda ${labels[nextState] ?? nextState}${smsHint}.`,
@@ -437,6 +493,7 @@ export class KdsBoardComponent implements OnDestroy {
     this.cancelTarget.set(orden);
     this.cancelMotivo = 'Cliente canceló';
     this.reportarComoAlbur = false;
+    this.pinAutorizacion = '';
   }
 
   closeCancelModal(): void {
@@ -458,6 +515,7 @@ export class KdsBoardComponent implements OnDestroy {
       await this.store.avanzarEstadoOrden(ord.id, 'cancelada', {
         motivo_cancelacion: this.cancelMotivo.trim() || 'Cancelada en cocina',
         reportar_nombre_troll: this.reportarComoAlbur,
+        pin_autorizacion: this.pinAutorizacion.trim() || undefined,
       });
       const extra = this.reportarComoAlbur
         ? ` · Nombre «${ord.cliente_nombre}» reportado al filtro anti-albur.`
@@ -466,6 +524,8 @@ export class KdsBoardComponent implements OnDestroy {
           : '.';
       this.store.pushToast(`Comanda ${ord.folio} cancelada`, `${this.cancelMotivo}${extra}`, 'warning');
       this.closeCancelModal();
+    } catch (err: any) {
+      this.store.pushToast('Autorización requerida', err?.error?.detail ?? 'No se pudo cancelar.', 'error');
     } finally {
       this.canceling.set(false);
     }

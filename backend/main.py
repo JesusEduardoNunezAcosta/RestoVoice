@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -10,13 +11,17 @@ from typing import Any, List, Optional
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
 from sqlalchemy import desc, func
 from sqlalchemy.orm import Session, joinedload
 
 from database import DATABASE_URL, SessionLocal, get_db, init_db
 from models import (
     ConfiguracionRestaurante,
+    CorteCaja,
+    CuponDescuento,
     DetalleOrden,
+    Empleado,
     EstadoMesa,
     EstadoOrden,
     EstadoReservacion,
@@ -27,16 +32,27 @@ from models import (
     OrigenOrden,
     OrigenReservacion,
     Producto,
+    RegistroAuditoria,
     RegistroLlamada,
     ReporteNombreTroll,
     Reservacion,
+    RolEmpleado,
+    TipoDescuento,
     TipoOrden,
 )
 from notifications import notification_service
 from schemas import (
     ConfiguracionRestauranteOut,
     ConfiguracionRestauranteUpdate,
+    CorteCajaCreate,
+    CorteCajaOut,
+    CuponCreate,
+    CuponOut,
+    CuponUpdate,
     DetalleOrdenOut,
+    EmpleadoCreate,
+    EmpleadoOut,
+    EmpleadoUpdate,
     MesaOut,
     MesaUpdate,
     MetricasTurnoOut,
@@ -45,9 +61,16 @@ from schemas import (
     OrdenCobroRequest,
     OrdenCreate,
     OrdenEstadoUpdate,
+    OrdenModificarAIRequest,
     OrdenOut,
+    PinLoginRequest,
+    PinLoginResponse,
+    ProductoCreate,
     ProductoDisponibilidadUpdate,
     ProductoOut,
+    ProductoStockUpdate,
+    ProductoUpdate,
+    RegistroAuditoriaOut,
     RegistroLlamadaOut,
     ReporteNombreTrollCreate,
     ReporteNombreTrollOut,
@@ -58,8 +81,21 @@ from schemas import (
     SimularLlamadaResponse,
     TransferirHumanoRequest,
     TransferirHumanoResponse,
+    ValidarCuponRequest,
+    ValidarCuponResponse,
 )
 from seed import seed_database, seed_default_config
+from services_v2 import (
+    build_corte_csv,
+    compute_analytics_summary,
+    consume_stock_for_item,
+    evaluate_coupon,
+    get_permisos_rol,
+    log_auditoria,
+    next_corte_folio,
+    restore_stock_for_order,
+    serialize_public_tracking,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -68,6 +104,7 @@ from seed import seed_database, seed_default_config
 class ConnectionManager:
     def __init__(self) -> None:
         self.active_connections: list[WebSocket] = []
+        self.tracking_connections: dict[str, list[WebSocket]] = {}
 
     async def connect(self, websocket: WebSocket) -> None:
         await websocket.accept()
@@ -76,6 +113,19 @@ class ConnectionManager:
     def disconnect(self, websocket: WebSocket) -> None:
         if websocket in self.active_connections:
             self.active_connections.remove(websocket)
+
+    async def connect_tracking(self, folio: str, websocket: WebSocket) -> None:
+        key = folio.strip().upper()
+        await websocket.accept()
+        self.tracking_connections.setdefault(key, []).append(websocket)
+
+    def disconnect_tracking(self, folio: str, websocket: WebSocket) -> None:
+        key = folio.strip().upper()
+        conns = self.tracking_connections.get(key)
+        if conns and websocket in conns:
+            conns.remove(websocket)
+            if not conns:
+                self.tracking_connections.pop(key, None)
 
     async def broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
         message = {
@@ -92,8 +142,79 @@ class ConnectionManager:
         for ws in stale:
             self.disconnect(ws)
 
+    async def broadcast_tracking(self, folio: str, tracking_payload: dict[str, Any]) -> None:
+        key = folio.strip().upper()
+        conns = list(self.tracking_connections.get(key, []))
+        if not conns:
+            return
+        message = {
+            "event": "seguimiento_actualizado",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "data": tracking_payload,
+        }
+        stale: list[WebSocket] = []
+        for ws in conns:
+            try:
+                await ws.send_json(message)
+            except Exception:
+                stale.append(ws)
+        for ws in stale:
+            self.disconnect_tracking(key, ws)
+
 
 ws_manager = ConnectionManager()
+
+
+async def _dispatch_upcoming_reservation_reminders() -> list[dict[str, Any]]:
+    """Envía recordatorios SMS automáticos a reservaciones confirmadas dentro de la próxima hora."""
+    sent_items: list[dict[str, Any]] = []
+    now = datetime.now(timezone.utc)
+    horizon = now + timedelta(minutes=65)
+    with SessionLocal() as db:
+        cfg = _get_or_init_config(db)
+        upcoming = (
+            db.query(Reservacion)
+            .options(joinedload(Reservacion.mesa))
+            .filter(
+                Reservacion.estado == EstadoReservacion.confirmada,
+                Reservacion.recordatorio_enviado == False,  # noqa: E712
+            )
+            .all()
+        )
+        for res in upcoming:
+            fh = res.fecha_hora.replace(tzinfo=timezone.utc) if res.fecha_hora.tzinfo is None else res.fecha_hora
+            if now - timedelta(minutes=5) <= fh <= horizon:
+                ref_id = f"RES-{res.id}"
+                notif = notification_service.send_reservation_reminder(
+                    referencia_id=ref_id,
+                    cliente_nombre=res.cliente_nombre,
+                    telefono=res.telefono,
+                    fecha_hora_legible=fh.strftime("%d/%m/%Y %H:%M"),
+                    personas=res.personas,
+                    mesa_numero=res.mesa.numero if res.mesa else None,
+                    restaurante=cfg.nombre_restaurante,
+                )
+                res.recordatorio_enviado = True
+                res.recordatorio_enviado_at = now
+                res.whatsapp_enviado = True
+                db.commit()
+                db.refresh(res)
+                out = _serialize_reservacion(res)
+                await ws_manager.broadcast("notificacion_enviada", notif)
+                await ws_manager.broadcast("reservacion_actualizada", out.model_dump(mode="json"))
+                sent_items.append({"reservacion_id": res.id, "cliente_nombre": res.cliente_nombre, "notificacion": notif})
+    return sent_items
+
+
+async def _reminder_scheduler_loop() -> None:
+    while True:
+        try:
+            await asyncio.sleep(60)
+            await _dispatch_upcoming_reservation_reminders()
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            await asyncio.sleep(60)
 
 
 # ---------------------------------------------------------------------------
@@ -104,13 +225,17 @@ async def lifespan(_: FastAPI):
     init_db()
     with SessionLocal() as db:
         seed_database(db, force=False)
-    yield
+    reminder_task = asyncio.create_task(_reminder_scheduler_loop())
+    try:
+        yield
+    finally:
+        reminder_task.cancel()
 
 
 app = FastAPI(
     title="RestoVoice AI + POS API",
-    version="1.1.0",
-    description="API REST, WebSockets, Notificaciones WhatsApp/SMS y 9 Tools de Function Calling para RestoVoice AI + POS.",
+    version="2.0.0",
+    description="API REST, WebSockets (POS + Tracking Público), Roles PIN, Analítica/Corte de Caja, Menú/Stock y 12 Tools de Function Calling para RestoVoice AI + POS.",
     lifespan=lifespan,
 )
 
@@ -173,6 +298,7 @@ async def _bg_send_order_confirmation(
     resumen_items: str,
     total: float,
     restaurante: str,
+    tracking_url: Optional[str] = None,
 ) -> None:
     notif = notification_service.send_order_confirmation(
         folio=folio,
@@ -182,6 +308,7 @@ async def _bg_send_order_confirmation(
         resumen_items=resumen_items,
         total=total,
         restaurante=restaurante,
+        tracking_url=tracking_url,
     )
     await ws_manager.broadcast("notificacion_enviada", notif)
 
@@ -195,6 +322,7 @@ async def _bg_send_order_status_update(
     tipo: str,
     restaurante: str,
     motivo: Optional[str] = None,
+    tracking_url: Optional[str] = None,
 ) -> None:
     notif = notification_service.send_order_status_update(
         folio=folio,
@@ -204,6 +332,7 @@ async def _bg_send_order_status_update(
         tipo=tipo,
         restaurante=restaurante,
         motivo=motivo,
+        tracking_url=tracking_url,
     )
     await ws_manager.broadcast("notificacion_enviada", notif)
 
@@ -439,7 +568,7 @@ def _next_folio(db: Session) -> str:
     return f"ORD-{max_num + 1}"
 
 
-def _serialize_orden(orden: Orden) -> OrdenOut:
+def _serialize_orden(orden: Orden, base_url: Optional[str] = None) -> OrdenOut:
     detalles_out = [
         DetalleOrdenOut(
             id=d.id,
@@ -448,6 +577,7 @@ def _serialize_orden(orden: Orden) -> OrdenOut:
             cantidad=d.cantidad,
             precio_unitario=float(d.precio_unitario),
             notas=d.notas,
+            modificadores=d.modificadores or [],
             subtotal=float(d.subtotal),
         )
         for d in orden.detalles
@@ -463,13 +593,21 @@ def _serialize_orden(orden: Orden) -> OrdenOut:
         direccion_entrega=orden.direccion_entrega,
         metodo_pago=orden.metodo_pago,
         subtotal=float(orden.subtotal),
+        descuento=float(orden.descuento or 0),
+        codigo_cupon=orden.codigo_cupon,
         impuestos=float(orden.impuestos),
+        propina=float(orden.propina or 0),
         total=float(orden.total),
         iva_incluido=orden.iva_incluido,
         estado=orden.estado,
         pagada=orden.pagada,
         origen=orden.origen,
         whatsapp_enviado=orden.whatsapp_enviado,
+        empleado_nombre=orden.empleado_nombre,
+        empleado_rol=orden.empleado_rol,
+        cancelado_por=orden.cancelado_por,
+        motivo_cancelacion=orden.motivo_cancelacion,
+        tracking_url=notification_service.build_tracking_url(orden.folio, base_url=base_url),
         created_at=orden.created_at,
         detalles=detalles_out,
     )
@@ -489,6 +627,8 @@ def _serialize_reservacion(res: Reservacion) -> ReservacionOut:
         estado=res.estado,
         notas=res.notas,
         whatsapp_enviado=res.whatsapp_enviado,
+        recordatorio_enviado=bool(res.recordatorio_enviado),
+        recordatorio_enviado_at=res.recordatorio_enviado_at,
         created_at=res.created_at,
     )
 
@@ -662,6 +802,54 @@ def _select_optimal_table(db: Session, personas: int, mesa_id: Optional[int] = N
     return candidates[0] if candidates else None
 
 
+def _resolve_item_modifiers(prod: Producto, raw_mods: Optional[list[dict[str, Any]]]) -> tuple[list[dict[str, Any]], Decimal]:
+    """Resuelve modificadores seleccionados contra el catálogo del producto o extras enviados."""
+    if not raw_mods:
+        return [], Decimal("0.00")
+    catalog_by_norm = {_norm(m.get("nombre", "")): m for m in (prod.modificadores or []) if m.get("nombre")}
+    resolved: list[dict[str, Any]] = []
+    extra_sum = Decimal("0.00")
+    for rm in raw_mods:
+        if isinstance(rm, str):
+            m_name = rm.strip()
+            m_price = Decimal("0.00")
+        else:
+            m_name = str(rm.get("nombre") or "").strip()
+            m_price = Decimal(str(rm.get("precio_extra") or 0))
+        if not m_name:
+            continue
+        cat_match = catalog_by_norm.get(_norm(m_name))
+        if cat_match is not None:
+            m_name = str(cat_match.get("nombre") or m_name)
+            m_price = Decimal(str(cat_match.get("precio_extra") or 0))
+        m_price = _q2(max(Decimal("0.00"), m_price))
+        extra_sum += m_price
+        resolved.append({"nombre": m_name, "precio_extra": float(m_price)})
+    return resolved, _q2(extra_sum)
+
+
+def _recalculate_order_totals(
+    *,
+    raw_sum: Decimal,
+    iva_incluido: bool,
+    descuento: Decimal,
+    propina: Decimal,
+) -> tuple[Decimal, Decimal, Decimal, Decimal]:
+    """Retorna (subtotal, descuento, impuestos, total)."""
+    desc_clamped = _q2(min(raw_sum, max(Decimal("0.00"), descuento)))
+    net_raw = _q2(max(Decimal("0.00"), raw_sum - desc_clamped))
+    prop = _q2(max(Decimal("0.00"), propina))
+    if iva_incluido:
+        subtotal = _q2(net_raw / (Decimal("1.00") + IVA_RATE))
+        impuestos = _q2(net_raw - subtotal)
+        total = _q2(net_raw + prop)
+    else:
+        subtotal = _q2(raw_sum)
+        impuestos = _q2(net_raw * IVA_RATE)
+        total = _q2(net_raw + impuestos + prop)
+    return subtotal, desc_clamped, impuestos, total
+
+
 def _build_and_save_order(
     db: Session,
     *,
@@ -675,7 +863,11 @@ def _build_and_save_order(
     pagada: bool,
     origen: OrigenOrden,
     items: list[dict[str, Any]],
-) -> Orden:
+    propina: float = 0.0,
+    codigo_cupon: Optional[str] = None,
+    empleado_nombre: Optional[str] = None,
+    empleado_rol: Optional[str] = None,
+) -> tuple[Orden, list[Producto]]:
     if tipo == TipoOrden.mesa:
         if not mesa_id:
             raise HTTPException(status_code=400, detail="Selecciona una mesa para órdenes 'En Mesa'.")
@@ -695,6 +887,7 @@ def _build_and_save_order(
 
     detalles: list[DetalleOrden] = []
     raw_sum = Decimal("0.00")
+    touched_products: list[Producto] = []
 
     for raw_item in items:
         prod = _resolve_producto(db, raw_item.get("producto_id"), raw_item.get("nombre_producto"))
@@ -706,26 +899,42 @@ def _build_and_save_order(
         qty = int(raw_item.get("cantidad", 1))
         if qty < 1:
             raise HTTPException(status_code=400, detail="La cantidad debe ser al menos 1.")
-        line_sub = _q2(Decimal(prod.precio) * qty)
+        if consume_stock_for_item(prod, qty):
+            touched_products.append(prod)
+
+        mods_resolved, extra_unit = _resolve_item_modifiers(prod, raw_item.get("modificadores"))
+        unit_price = _q2(Decimal(prod.precio) + extra_unit)
+        line_sub = _q2(unit_price * qty)
         raw_sum += line_sub
         detalles.append(
             DetalleOrden(
                 producto_id=prod.id,
                 cantidad=qty,
-                precio_unitario=prod.precio,
+                precio_unitario=unit_price,
                 notas=raw_item.get("notas"),
+                modificadores=mods_resolved,
                 subtotal=line_sub,
             )
         )
 
-    if iva_incluido:
-        total = _q2(raw_sum)
-        subtotal = _q2(total / (Decimal("1.00") + IVA_RATE))
-        impuestos = _q2(total - subtotal)
-    else:
-        subtotal = _q2(raw_sum)
-        impuestos = _q2(subtotal * IVA_RATE)
-        total = _q2(subtotal + impuestos)
+    # Validar cupón si fue proporcionado
+    descuento_amt = Decimal("0.00")
+    cupon_aplicado: Optional[str] = None
+    if codigo_cupon and codigo_cupon.strip():
+        valido, desc_calc, msg_cup, cupon_obj = evaluate_coupon(db, codigo_cupon, raw_sum)
+        if not valido or cupon_obj is None:
+            raise HTTPException(status_code=400, detail=msg_cup)
+        descuento_amt = desc_calc
+        cupon_aplicado = cupon_obj.codigo
+        cupon_obj.usos_actuales += 1
+
+    propina_dec = _q2(Decimal(str(propina or 0)))
+    subtotal, descuento_amt, impuestos, total = _recalculate_order_totals(
+        raw_sum=raw_sum,
+        iva_incluido=iva_incluido,
+        descuento=descuento_amt,
+        propina=propina_dec,
+    )
 
     folio = _next_folio(db)
     orden = Orden(
@@ -737,18 +946,33 @@ def _build_and_save_order(
         direccion_entrega=direccion_entrega.strip() if direccion_entrega else None,
         metodo_pago=metodo_pago,
         subtotal=subtotal,
+        descuento=descuento_amt,
+        codigo_cupon=cupon_aplicado,
         impuestos=impuestos,
+        propina=propina_dec,
         total=total,
         iva_incluido=iva_incluido,
         estado=EstadoOrden.pendiente,
         pagada=pagada,
         origen=origen,
+        empleado_nombre=(empleado_nombre or ("RestoVoice AI" if origen == OrigenOrden.voz_ia else None)),
+        empleado_rol=(empleado_rol or ("ia" if origen == OrigenOrden.voz_ia else None)),
         detalles=detalles,
     )
     db.add(orden)
 
     if mesa:
         mesa.estado = EstadoMesa.ocupada
+
+    log_auditoria(
+        db,
+        empleado_nombre=orden.empleado_nombre or "Sistema POS",
+        empleado_rol=orden.empleado_rol or "pos",
+        accion="crear_orden",
+        entidad="orden",
+        referencia_id=folio,
+        detalle=f"Orden {folio} ({tipo.value}) · ${float(total):.2f} MXN" + (f" · Cupón {cupon_aplicado}" if cupon_aplicado else ""),
+    )
 
     db.commit()
     db.refresh(orden)
@@ -759,7 +983,7 @@ def _build_and_save_order(
         .first()
     )
     assert orden is not None
-    return orden
+    return orden, touched_products
 
 
 async def _cancel_reservation_and_release_table(
@@ -832,6 +1056,55 @@ async def websocket_pos(websocket: WebSocket):
         ws_manager.disconnect(websocket)
 
 
+@app.websocket("/ws/seguimiento/{folio}")
+async def websocket_tracking(websocket: WebSocket, folio: str):
+    key = folio.strip().upper()
+    await ws_manager.connect_tracking(key, websocket)
+    try:
+        with SessionLocal() as db:
+            orden = (
+                db.query(Orden)
+                .options(joinedload(Orden.detalles).joinedload(DetalleOrden.producto), joinedload(Orden.mesa))
+                .filter(func.upper(Orden.folio) == key)
+                .first()
+            )
+            if orden:
+                cfg = _get_or_init_config(db)
+                await websocket.send_json(
+                    {
+                        "event": "seguimiento_actualizado",
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "data": serialize_public_tracking(orden, cfg),
+                    }
+                )
+        while True:
+            msg = await websocket.receive_text()
+            if msg == "ping":
+                await websocket.send_json({"event": "pong", "timestamp": datetime.now(timezone.utc).isoformat()})
+    except WebSocketDisconnect:
+        ws_manager.disconnect_tracking(key, websocket)
+    except Exception:
+        ws_manager.disconnect_tracking(key, websocket)
+
+
+@app.get("/api/public/seguimiento/{folio}")
+def get_public_order_tracking(folio: str, db: Session = Depends(get_db)):
+    """Vista pública sin autenticación para seguimiento en vivo estilo Uber Eats / Domino's."""
+    raw = folio.strip().upper().replace("#", "")
+    if raw.isdigit():
+        raw = f"ORD-{raw}"
+    orden = (
+        db.query(Orden)
+        .options(joinedload(Orden.detalles).joinedload(DetalleOrden.producto), joinedload(Orden.mesa))
+        .filter(func.upper(Orden.folio) == raw)
+        .first()
+    )
+    if not orden:
+        raise HTTPException(status_code=404, detail=f"No encontramos el pedido '{folio}'. Verifica tu folio.")
+    cfg = _get_or_init_config(db)
+    return serialize_public_tracking(orden, cfg)
+
+
 # ---------------------------------------------------------------------------
 # Salud, Métricas, Configuración Restaurante y Notificaciones
 # ---------------------------------------------------------------------------
@@ -839,6 +1112,7 @@ async def websocket_pos(websocket: WebSocket):
 def health_check():
     return {
         "status": "ok",
+        "version": "2.0.0",
         "service": "RestoVoice AI + POS",
         "database_driver": "postgresql" if DATABASE_URL.startswith("postgresql") else "sqlite",
         "ai_voice_agent": "online",
@@ -866,11 +1140,248 @@ async def update_configuracion(body: ConfiguracionRestauranteUpdate, db: Session
     cfg.telefono_recepcion = body.telefono_recepcion.strip()
     cfg.metodos_pago_aceptados = [m.strip() for m in body.metodos_pago_aceptados if m.strip()]
     cfg.servicios_disponibles = body.servicios_disponibles
+    if body.sugerencias_upsell is not None:
+        cfg.sugerencias_upsell = body.sugerencias_upsell
+    if body.public_base_url is not None and body.public_base_url.strip():
+        cfg.public_base_url = body.public_base_url.strip().rstrip("/")
     db.commit()
     db.refresh(cfg)
     out = ConfiguracionRestauranteOut.model_validate(cfg)
     await ws_manager.broadcast("configuracion_actualizada", out.model_dump(mode="json"))
     return out
+
+
+# ---------------------------------------------------------------------------
+# Acceso por PIN, Personal, Roles y Auditoría
+# ---------------------------------------------------------------------------
+@app.post("/api/auth/pin", response_model=PinLoginResponse)
+def login_por_pin(body: PinLoginRequest, db: Session = Depends(get_db)):
+    emp = (
+        db.query(Empleado)
+        .filter(Empleado.pin == body.pin.strip(), Empleado.activo == True)  # noqa: E712
+        .first()
+    )
+    if not emp:
+        raise HTTPException(status_code=401, detail="PIN incorrecto o usuario inactivo.")
+    log_auditoria(
+        db,
+        empleado_nombre=emp.nombre,
+        empleado_rol=emp.rol.value,
+        accion="login_pin",
+        entidad="empleado",
+        referencia_id=str(emp.id),
+        detalle=f"Acceso autorizado como {emp.rol.value}.",
+    )
+    db.commit()
+    return PinLoginResponse(
+        ok=True,
+        empleado=EmpleadoOut.model_validate(emp),
+        permisos=get_permisos_rol(emp.rol),
+    )
+
+
+@app.get("/api/empleados", response_model=List[EmpleadoOut])
+def list_empleados(db: Session = Depends(get_db)):
+    return db.query(Empleado).order_by(Empleado.id.asc()).all()
+
+
+@app.post("/api/empleados", response_model=EmpleadoOut, status_code=201)
+async def create_empleado(body: EmpleadoCreate, db: Session = Depends(get_db)):
+    exists = db.query(Empleado).filter(Empleado.pin == body.pin.strip()).first()
+    if exists:
+        raise HTTPException(status_code=409, detail="Ese PIN ya está asignado a otro empleado.")
+    emp = Empleado(nombre=body.nombre.strip(), rol=body.rol, pin=body.pin.strip(), activo=True)
+    db.add(emp)
+    log_auditoria(
+        db,
+        empleado_nombre="Administrador",
+        empleado_rol="admin",
+        accion="crear_empleado",
+        entidad="empleado",
+        detalle=f"Alta de {emp.nombre} ({emp.rol.value})",
+    )
+    db.commit()
+    db.refresh(emp)
+    return emp
+
+
+@app.patch("/api/empleados/{empleado_id}", response_model=EmpleadoOut)
+async def update_empleado(empleado_id: int, body: EmpleadoUpdate, db: Session = Depends(get_db)):
+    emp = db.query(Empleado).filter(Empleado.id == empleado_id).first()
+    if not emp:
+        raise HTTPException(status_code=404, detail="Empleado no encontrado.")
+    if body.pin is not None and body.pin.strip() != emp.pin:
+        dup = db.query(Empleado).filter(Empleado.pin == body.pin.strip(), Empleado.id != emp.id).first()
+        if dup:
+            raise HTTPException(status_code=409, detail="Ese PIN ya está asignado a otro empleado.")
+        emp.pin = body.pin.strip()
+    if body.nombre is not None:
+        emp.nombre = body.nombre.strip()
+    if body.rol is not None:
+        emp.rol = body.rol
+    if body.activo is not None:
+        emp.activo = body.activo
+    db.commit()
+    db.refresh(emp)
+    return emp
+
+
+@app.delete("/api/empleados/{empleado_id}")
+async def delete_empleado(empleado_id: int, db: Session = Depends(get_db)):
+    emp = db.query(Empleado).filter(Empleado.id == empleado_id).first()
+    if not emp:
+        raise HTTPException(status_code=404, detail="Empleado no encontrado.")
+    if emp.rol == RolEmpleado.admin and db.query(Empleado).filter(Empleado.rol == RolEmpleado.admin, Empleado.activo == True).count() <= 1:  # noqa: E712
+        raise HTTPException(status_code=400, detail="Debe existir al menos un administrador activo.")
+    db.delete(emp)
+    db.commit()
+    return {"ok": True, "id": empleado_id}
+
+
+@app.get("/api/auditoria", response_model=List[RegistroAuditoriaOut])
+def list_auditoria(limit: int = Query(default=60, ge=1, le=200), db: Session = Depends(get_db)):
+    return db.query(RegistroAuditoria).order_by(desc(RegistroAuditoria.created_at)).limit(limit).all()
+
+
+# ---------------------------------------------------------------------------
+# Cupones de Descuento
+# ---------------------------------------------------------------------------
+@app.get("/api/cupones", response_model=List[CuponOut])
+def list_cupones(db: Session = Depends(get_db)):
+    return db.query(CuponDescuento).order_by(desc(CuponDescuento.created_at)).all()
+
+
+@app.post("/api/cupones", response_model=CuponOut, status_code=201)
+async def create_cupon(body: CuponCreate, db: Session = Depends(get_db)):
+    code = body.codigo.strip().upper().replace(" ", "")
+    if db.query(CuponDescuento).filter(CuponDescuento.codigo == code).first():
+        raise HTTPException(status_code=409, detail=f"Ya existe un cupón con el código '{code}'.")
+    cupon = CuponDescuento(
+        codigo=code,
+        descripcion=body.descripcion.strip(),
+        tipo=body.tipo,
+        valor=Decimal(str(body.valor)),
+        monto_minimo=Decimal(str(body.monto_minimo)),
+        usos_maximos=body.usos_maximos,
+        activo=body.activo,
+    )
+    db.add(cupon)
+    db.commit()
+    db.refresh(cupon)
+    out = CuponOut.model_validate(cupon)
+    await ws_manager.broadcast("cupon_actualizado", out.model_dump(mode="json"))
+    return out
+
+
+@app.patch("/api/cupones/{cupon_id}", response_model=CuponOut)
+async def update_cupon(cupon_id: int, body: CuponUpdate, db: Session = Depends(get_db)):
+    cupon = db.query(CuponDescuento).filter(CuponDescuento.id == cupon_id).first()
+    if not cupon:
+        raise HTTPException(status_code=404, detail="Cupón no encontrado.")
+    if body.descripcion is not None:
+        cupon.descripcion = body.descripcion.strip()
+    if body.tipo is not None:
+        cupon.tipo = body.tipo
+    if body.valor is not None:
+        cupon.valor = Decimal(str(body.valor))
+    if body.monto_minimo is not None:
+        cupon.monto_minimo = Decimal(str(body.monto_minimo))
+    if body.usos_maximos is not None:
+        cupon.usos_maximos = body.usos_maximos
+    if body.activo is not None:
+        cupon.activo = body.activo
+    db.commit()
+    db.refresh(cupon)
+    out = CuponOut.model_validate(cupon)
+    await ws_manager.broadcast("cupon_actualizado", out.model_dump(mode="json"))
+    return out
+
+
+@app.delete("/api/cupones/{cupon_id}")
+async def delete_cupon(cupon_id: int, db: Session = Depends(get_db)):
+    cupon = db.query(CuponDescuento).filter(CuponDescuento.id == cupon_id).first()
+    if not cupon:
+        raise HTTPException(status_code=404, detail="Cupón no encontrado.")
+    db.delete(cupon)
+    db.commit()
+    return {"ok": True, "id": cupon_id}
+
+
+@app.post("/api/cupones/validar", response_model=ValidarCuponResponse)
+def validar_cupon_endpoint(body: ValidarCuponRequest, db: Session = Depends(get_db)):
+    valido, desc_amt, msg, cupon = evaluate_coupon(db, body.codigo, Decimal(str(body.subtotal)))
+    return ValidarCuponResponse(
+        valido=valido,
+        codigo=body.codigo.strip().upper(),
+        descuento=float(desc_amt),
+        mensaje=msg,
+        cupon=CuponOut.model_validate(cupon) if cupon else None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Analítica y Corte de Caja (PDF / CSV)
+# ---------------------------------------------------------------------------
+@app.get("/api/analitica/resumen")
+def get_analitica_resumen(db: Session = Depends(get_db)):
+    return compute_analytics_summary(db)
+
+
+@app.get("/api/cortes-caja", response_model=List[CorteCajaOut])
+def list_cortes_caja(db: Session = Depends(get_db)):
+    return db.query(CorteCaja).order_by(desc(CorteCaja.created_at)).limit(30).all()
+
+
+@app.post("/api/cortes-caja", response_model=CorteCajaOut, status_code=201)
+async def create_corte_caja(body: CorteCajaCreate, db: Session = Depends(get_db)):
+    summary = compute_analytics_summary(db)
+    t = summary["totales_turno"]
+    mp_map = {m["metodo"]: m["total"] for m in summary["por_metodo_pago"]}
+    orig = summary["origen_ordenes"]
+    folio = next_corte_folio(db)
+
+    corte = CorteCaja(
+        folio_corte=folio,
+        empleado_nombre=body.empleado_nombre.strip(),
+        empleado_rol=body.empleado_rol.strip(),
+        total_ventas=Decimal(str(t["ventas_totales"])),
+        total_propinas=Decimal(str(t["propinas"])),
+        total_descuentos=Decimal(str(t["descuentos"])),
+        total_efectivo=Decimal(str(mp_map.get("efectivo", 0.0))),
+        total_tarjeta=Decimal(str(mp_map.get("tarjeta", 0.0))),
+        total_transferencia=Decimal(str(mp_map.get("transferencia", 0.0))),
+        ordenes_pagadas=int(t["ordenes_pagadas"]),
+        ordenes_canceladas=int(t["ordenes_canceladas"]),
+        ordenes_ia=int(orig["voz_ia"]["ordenes"]),
+        ordenes_pos=int(orig["pos_manual"]["ordenes"]),
+        notas=body.notas.strip() if body.notas else None,
+    )
+    db.add(corte)
+    log_auditoria(
+        db,
+        empleado_nombre=corte.empleado_nombre,
+        empleado_rol=corte.empleado_rol,
+        accion="corte_caja",
+        entidad="corte_caja",
+        referencia_id=folio,
+        detalle=f"Corte {folio} · Ventas ${t['ventas_totales']:.2f} MXN · Propinas ${t['propinas']:.2f}",
+    )
+    db.commit()
+    db.refresh(corte)
+    out = CorteCajaOut.model_validate(corte)
+    await ws_manager.broadcast("corte_caja_creado", out.model_dump(mode="json"))
+    return out
+
+
+@app.get("/api/cortes-caja/export.csv")
+def export_corte_caja_csv(db: Session = Depends(get_db)):
+    csv_text = build_corte_csv(db)
+    filename = f"RestoVoice_CorteCaja_{datetime.now().strftime('%Y%m%d_%H%M')}.csv"
+    return PlainTextResponse(
+        content=csv_text,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.get("/api/notificaciones", response_model=List[NotificacionEnviadaOut])
@@ -944,6 +1455,107 @@ def list_productos(
     return productos
 
 
+@app.post("/api/productos", response_model=ProductoOut, status_code=201)
+async def create_producto(body: ProductoCreate, db: Session = Depends(get_db)):
+    stock_val = body.stock_disponible if body.controlar_stock else None
+    disp_val = body.disponible
+    if body.controlar_stock and (stock_val is None or stock_val <= 0):
+        stock_val = 0
+        disp_val = False
+    prod = Producto(
+        nombre=body.nombre.strip(),
+        descripcion=body.descripcion.strip(),
+        categoria=body.categoria.strip(),
+        precio=Decimal(str(body.precio)),
+        disponible=disp_val,
+        controlar_stock=body.controlar_stock,
+        stock_disponible=stock_val,
+        modificadores=[m.model_dump() for m in body.modificadores],
+    )
+    db.add(prod)
+    log_auditoria(
+        db,
+        empleado_nombre=body.empleado_nombre or "Administrador",
+        empleado_rol=body.empleado_rol or "admin",
+        accion="crear_producto",
+        entidad="producto",
+        detalle=f"Alta platillo '{prod.nombre}' (${float(prod.precio):.2f} MXN)",
+    )
+    db.commit()
+    db.refresh(prod)
+    out = ProductoOut.model_validate(prod)
+    await ws_manager.broadcast("producto_creado", out.model_dump(mode="json"))
+    return out
+
+
+@app.put("/api/productos/{producto_id}", response_model=ProductoOut)
+async def update_producto(producto_id: int, body: ProductoUpdate, db: Session = Depends(get_db)):
+    prod = db.query(Producto).filter(Producto.id == producto_id).first()
+    if not prod:
+        raise HTTPException(status_code=404, detail="Producto no encontrado.")
+    if body.nombre is not None:
+        prod.nombre = body.nombre.strip()
+    if body.descripcion is not None:
+        prod.descripcion = body.descripcion.strip()
+    if body.categoria is not None:
+        prod.categoria = body.categoria.strip()
+    if body.precio is not None:
+        prod.precio = Decimal(str(body.precio))
+    if body.disponible is not None:
+        prod.disponible = body.disponible
+    if body.controlar_stock is not None:
+        prod.controlar_stock = body.controlar_stock
+    if body.stock_disponible is not None:
+        prod.stock_disponible = body.stock_disponible
+    if prod.controlar_stock:
+        if prod.stock_disponible is None:
+            prod.stock_disponible = 0
+        prod.disponible = prod.stock_disponible > 0
+    if body.modificadores is not None:
+        prod.modificadores = [m.model_dump() for m in body.modificadores]
+    log_auditoria(
+        db,
+        empleado_nombre=body.empleado_nombre or "Administrador",
+        empleado_rol=body.empleado_rol or "admin",
+        accion="editar_producto",
+        entidad="producto",
+        referencia_id=str(prod.id),
+        detalle=f"Editó '{prod.nombre}' · ${float(prod.precio):.2f} MXN · stock={prod.stock_disponible}",
+    )
+    db.commit()
+    db.refresh(prod)
+    out = ProductoOut.model_validate(prod)
+    await ws_manager.broadcast("producto_actualizado", out.model_dump(mode="json"))
+    return out
+
+
+@app.delete("/api/productos/{producto_id}")
+async def delete_producto(producto_id: int, db: Session = Depends(get_db)):
+    prod = db.query(Producto).filter(Producto.id == producto_id).first()
+    if not prod:
+        raise HTTPException(status_code=404, detail="Producto no encontrado.")
+    used_count = db.query(DetalleOrden).filter(DetalleOrden.producto_id == producto_id).count()
+    if used_count > 0:
+        raise HTTPException(
+            status_code=409,
+            detail="Este platillo ya tiene historial de ventas en órdenes. Márcalo como Agotado en lugar de eliminarlo.",
+        )
+    nombre = prod.nombre
+    db.delete(prod)
+    log_auditoria(
+        db,
+        empleado_nombre="Administrador",
+        empleado_rol="admin",
+        accion="eliminar_producto",
+        entidad="producto",
+        referencia_id=str(producto_id),
+        detalle=f"Eliminó platillo '{nombre}' del menú.",
+    )
+    db.commit()
+    await ws_manager.broadcast("producto_eliminado", {"id": producto_id, "nombre": nombre})
+    return {"ok": True, "id": producto_id, "nombre": nombre}
+
+
 @app.patch("/api/productos/{producto_id}/disponibilidad", response_model=ProductoOut)
 async def toggle_producto_disponibilidad(
     producto_id: int,
@@ -954,6 +1566,37 @@ async def toggle_producto_disponibilidad(
     if not prod:
         raise HTTPException(status_code=404, detail="Producto no encontrado.")
     prod.disponible = body.disponible
+    if prod.controlar_stock and body.disponible and (prod.stock_disponible is None or prod.stock_disponible <= 0):
+        prod.stock_disponible = 5
+    db.commit()
+    db.refresh(prod)
+    out = ProductoOut.model_validate(prod)
+    await ws_manager.broadcast("producto_actualizado", out.model_dump(mode="json"))
+    return out
+
+
+@app.patch("/api/productos/{producto_id}/stock", response_model=ProductoOut)
+async def update_producto_stock(
+    producto_id: int,
+    body: ProductoStockUpdate,
+    db: Session = Depends(get_db),
+):
+    prod = db.query(Producto).filter(Producto.id == producto_id).first()
+    if not prod:
+        raise HTTPException(status_code=404, detail="Producto no encontrado.")
+    prod.controlar_stock = body.controlar_stock
+    prod.stock_disponible = body.stock_disponible if body.controlar_stock else None
+    if body.controlar_stock:
+        prod.disponible = body.stock_disponible > 0
+    log_auditoria(
+        db,
+        empleado_nombre=body.empleado_nombre or "Personal POS",
+        empleado_rol=body.empleado_rol or "admin",
+        accion="actualizar_stock",
+        entidad="producto",
+        referencia_id=str(prod.id),
+        detalle=f"Stock de '{prod.nombre}' actualizado a {prod.stock_disponible} porciones.",
+    )
     db.commit()
     db.refresh(prod)
     out = ProductoOut.model_validate(prod)
@@ -1019,8 +1662,12 @@ def get_orden(orden_id: int, db: Session = Depends(get_db)):
 
 
 @app.post("/api/ordenes", response_model=OrdenOut, status_code=201)
-async def create_orden_pos(body: OrdenCreate, db: Session = Depends(get_db)):
-    orden = _build_and_save_order(
+async def create_orden_pos(
+    body: OrdenCreate,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    orden, touched_products = _build_and_save_order(
         db,
         tipo=body.tipo,
         mesa_id=body.mesa_id,
@@ -1032,9 +1679,35 @@ async def create_orden_pos(body: OrdenCreate, db: Session = Depends(get_db)):
         pagada=body.pagada,
         origen=body.origen,
         items=[i.model_dump() for i in body.items],
+        propina=body.propina,
+        codigo_cupon=body.codigo_cupon,
+        empleado_nombre=body.empleado_nombre,
+        empleado_rol=body.empleado_rol,
     )
-    out = _serialize_orden(orden)
+    cfg = _get_or_init_config(db)
+    out = _serialize_orden(orden, base_url=cfg.public_base_url)
+
+    # Si el cliente proporcionó teléfono en caja, mandar confirmación + link de tracking
+    if orden.telefono:
+        resumen_items = ", ".join(f"{d.cantidad}x {d.producto_nombre}" for d in out.detalles)
+        orden.whatsapp_enviado = True
+        db.commit()
+        out.whatsapp_enviado = True
+        background_tasks.add_task(
+            _bg_send_order_confirmation,
+            folio=orden.folio,
+            cliente_nombre=orden.cliente_nombre,
+            telefono=orden.telefono,
+            tipo=orden.tipo.value,
+            resumen_items=resumen_items,
+            total=float(orden.total),
+            restaurante=cfg.nombre_restaurante,
+            tracking_url=out.tracking_url,
+        )
+
     await ws_manager.broadcast("nueva_orden", out.model_dump(mode="json"))
+    for tp in touched_products:
+        await ws_manager.broadcast("producto_actualizado", ProductoOut.model_validate(tp).model_dump(mode="json"))
     if orden.mesa:
         await ws_manager.broadcast("mesa_actualizada", _serialize_mesa(db, orden.mesa).model_dump(mode="json"))
     await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
@@ -1057,25 +1730,53 @@ async def update_orden_estado(
     if not orden:
         raise HTTPException(status_code=404, detail="Orden no encontrada.")
 
+    # Si se cancela desde rol restringido (mesero/cocina), validar PIN de autorización de admin/cajero
+    actor_nombre = body.empleado_nombre or "Personal POS"
+    actor_rol = (body.empleado_rol or "").lower()
+    if body.estado == EstadoOrden.cancelada and actor_rol in ("mesero", "cocina"):
+        if not body.pin_autorizacion:
+            raise HTTPException(
+                status_code=403,
+                detail="Solo Admin o Cajero puede cancelar comandas. Ingresa un PIN de autorización.",
+            )
+        auth_emp = (
+            db.query(Empleado)
+            .filter(
+                Empleado.pin == body.pin_autorizacion.strip(),
+                Empleado.activo == True,  # noqa: E712
+                Empleado.rol.in_([RolEmpleado.admin, RolEmpleado.cajero]),
+            )
+            .first()
+        )
+        if not auth_emp:
+            raise HTTPException(status_code=403, detail="PIN de autorización inválido (requiere Admin o Cajero).")
+        actor_nombre = f"{actor_nombre} (Aut. {auth_emp.nombre})"
+        actor_rol = auth_emp.rol.value
+
     prev_estado = orden.estado
     orden.estado = body.estado
 
-    # Si se cancela una comanda de mesa, liberar la mesa si no quedan otras cuentas activas sin pagar
+    # Si se cancela, restaurar porciones de stock y liberar mesa si aplica
     mesa_actualizada: Optional[Mesa] = None
-    if body.estado == EstadoOrden.cancelada and orden.mesa:
-        other_unpaid = (
-            db.query(Orden)
-            .filter(
-                Orden.mesa_id == orden.mesa.id,
-                Orden.id != orden.id,
-                Orden.pagada == False,  # noqa: E712
-                Orden.estado != EstadoOrden.cancelada,
+    restored_products: list[Producto] = []
+    if body.estado == EstadoOrden.cancelada and prev_estado != EstadoOrden.cancelada:
+        orden.cancelado_por = actor_nombre
+        orden.motivo_cancelacion = body.motivo_cancelacion or "Cancelada en cocina"
+        restored_products = restore_stock_for_order(orden)
+        if orden.mesa:
+            other_unpaid = (
+                db.query(Orden)
+                .filter(
+                    Orden.mesa_id == orden.mesa.id,
+                    Orden.id != orden.id,
+                    Orden.pagada == False,  # noqa: E712
+                    Orden.estado != EstadoOrden.cancelada,
+                )
+                .count()
             )
-            .count()
-        )
-        if other_unpaid == 0:
-            orden.mesa.estado = EstadoMesa.libre
-            mesa_actualizada = orden.mesa
+            if other_unpaid == 0:
+                orden.mesa.estado = EstadoMesa.libre
+                mesa_actualizada = orden.mesa
 
     # Opción 1-clic desde KDS: reportar nombre falso/albur al dataset anti-troll (sin bloquear el teléfono)
     if body.estado == EstadoOrden.cancelada and body.reportar_nombre_troll and orden.cliente_nombre:
@@ -1091,9 +1792,11 @@ async def update_orden_estado(
             ReporteNombreTrollOut.model_validate(entry).model_dump(mode="json"),
         )
 
+    cfg = _get_or_init_config(db)
+    tracking_url = notification_service.build_tracking_url(orden.folio, base_url=cfg.public_base_url)
+
     # Notificar automáticamente por SMS al cliente en cada cambio de estado (si tiene teléfono y no fue reportada como broma)
     if orden.telefono and prev_estado != body.estado and not body.reportar_nombre_troll:
-        cfg = _get_or_init_config(db)
         orden.whatsapp_enviado = True
         background_tasks.add_task(
             _bg_send_order_status_update,
@@ -1104,12 +1807,26 @@ async def update_orden_estado(
             tipo=orden.tipo.value,
             restaurante=cfg.nombre_restaurante,
             motivo=body.motivo_cancelacion,
+            tracking_url=tracking_url,
         )
+
+    log_auditoria(
+        db,
+        empleado_nombre=actor_nombre,
+        empleado_rol=actor_rol or "pos",
+        accion=f"orden_{body.estado.value}",
+        entidad="orden",
+        referencia_id=orden.folio,
+        detalle=f"Cambió {orden.folio} de {prev_estado.value} a {body.estado.value}" + (f" · {body.motivo_cancelacion}" if body.motivo_cancelacion else ""),
+    )
 
     db.commit()
     db.refresh(orden)
-    out = _serialize_orden(orden)
+    out = _serialize_orden(orden, base_url=cfg.public_base_url)
     await ws_manager.broadcast("orden_actualizada", out.model_dump(mode="json"))
+    await ws_manager.broadcast_tracking(orden.folio, serialize_public_tracking(orden, cfg))
+    for rp in restored_products:
+        await ws_manager.broadcast("producto_actualizado", ProductoOut.model_validate(rp).model_dump(mode="json"))
     if mesa_actualizada:
         await ws_manager.broadcast("mesa_actualizada", _serialize_mesa(db, mesa_actualizada).model_dump(mode="json"))
     await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
@@ -1126,6 +1843,31 @@ async def cobrar_orden(orden_id: int, body: OrdenCobroRequest, db: Session = Dep
     )
     if not orden:
         raise HTTPException(status_code=404, detail="Orden no encontrada.")
+
+    # Si se agrega propina o cupón al momento del cobro, recalcular totales
+    raw_sum = sum((Decimal(d.subtotal) for d in orden.detalles), Decimal("0.00"))
+    descuento_amt = Decimal(orden.descuento or 0)
+    if body.codigo_cupon and body.codigo_cupon.strip() and body.codigo_cupon.strip().upper() != (orden.codigo_cupon or ""):
+        valido, desc_calc, msg_cup, cupon_obj = evaluate_coupon(db, body.codigo_cupon, raw_sum)
+        if not valido or cupon_obj is None:
+            raise HTTPException(status_code=400, detail=msg_cup)
+        descuento_amt = desc_calc
+        orden.codigo_cupon = cupon_obj.codigo
+        cupon_obj.usos_actuales += 1
+
+    propina_dec = _q2(Decimal(str(body.propina))) if body.propina is not None else Decimal(orden.propina or 0)
+    subtotal, descuento_amt, impuestos, total = _recalculate_order_totals(
+        raw_sum=raw_sum,
+        iva_incluido=orden.iva_incluido,
+        descuento=descuento_amt,
+        propina=propina_dec,
+    )
+    orden.subtotal = subtotal
+    orden.descuento = descuento_amt
+    orden.impuestos = impuestos
+    orden.propina = propina_dec
+    orden.total = total
+
     if body.metodo_pago == MetodoPago.efectivo and body.monto_recibido is not None:
         if Decimal(str(body.monto_recibido)) < orden.total:
             raise HTTPException(status_code=400, detail="El monto recibido es menor al total de la cuenta.")
@@ -1151,10 +1893,22 @@ async def cobrar_orden(orden_id: int, body: OrdenCobroRequest, db: Session = Dep
             orden.mesa.estado = EstadoMesa.libre
             mesa_actualizada = orden.mesa
 
+    log_auditoria(
+        db,
+        empleado_nombre=body.empleado_nombre or "Caja POS",
+        empleado_rol=body.empleado_rol or "cajero",
+        accion="cobrar_orden",
+        entidad="orden",
+        referencia_id=orden.folio,
+        detalle=f"Cobro {orden.folio} · ${float(orden.total):.2f} MXN ({body.metodo_pago.value}, propina ${float(orden.propina):.2f})",
+    )
+
+    cfg = _get_or_init_config(db)
     db.commit()
     db.refresh(orden)
-    out = _serialize_orden(orden)
+    out = _serialize_orden(orden, base_url=cfg.public_base_url)
     await ws_manager.broadcast("orden_actualizada", out.model_dump(mode="json"))
+    await ws_manager.broadcast_tracking(orden.folio, serialize_public_tracking(orden, cfg))
     if mesa_actualizada:
         await ws_manager.broadcast("mesa_actualizada", _serialize_mesa(db, mesa_actualizada).model_dump(mode="json"))
     await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
@@ -1244,6 +1998,42 @@ async def cancelar_reservacion(
     return await _cancel_reservation_and_release_table(db, res_id, background_tasks)
 
 
+@app.post("/api/reservaciones/enviar-recordatorios")
+async def trigger_reservation_reminders():
+    """Ejecuta de inmediato la revisión de recordatorios SMS para reservaciones en la próxima hora."""
+    sent = await _dispatch_upcoming_reservation_reminders()
+    return {"ok": True, "enviados": len(sent), "detalle": sent}
+
+
+@app.post("/api/reservaciones/{res_id}/recordatorio", response_model=ReservacionOut)
+async def send_single_reservation_reminder(res_id: int, db: Session = Depends(get_db)):
+    """Envía manualmente un SMS de recordatorio a una reservación confirmada específica."""
+    res = db.query(Reservacion).options(joinedload(Reservacion.mesa)).filter(Reservacion.id == res_id).first()
+    if not res:
+        raise HTTPException(status_code=404, detail="Reservación no encontrada.")
+    if res.estado != EstadoReservacion.confirmada:
+        raise HTTPException(status_code=400, detail="Solo se pueden enviar recordatorios a reservaciones confirmadas.")
+    cfg = _get_or_init_config(db)
+    notif = notification_service.send_reservation_reminder(
+        referencia_id=f"RES-{res.id}",
+        cliente_nombre=res.cliente_nombre,
+        telefono=res.telefono,
+        fecha_hora_legible=res.fecha_hora.strftime("%d/%m/%Y %H:%M"),
+        personas=res.personas,
+        mesa_numero=res.mesa.numero if res.mesa else None,
+        restaurante=cfg.nombre_restaurante,
+    )
+    res.recordatorio_enviado = True
+    res.recordatorio_enviado_at = datetime.now(timezone.utc)
+    res.whatsapp_enviado = True
+    db.commit()
+    db.refresh(res)
+    out = _serialize_reservacion(res)
+    await ws_manager.broadcast("notificacion_enviada", notif)
+    await ws_manager.broadcast("reservacion_actualizada", out.model_dump(mode="json"))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # POS Endpoints: Historial de Llamadas IA
 # ---------------------------------------------------------------------------
@@ -1253,11 +2043,11 @@ def list_llamadas(db: Session = Depends(get_db)):
 
 
 # ---------------------------------------------------------------------------
-# AI VOICE / FUNCTION CALLING TOOLS ENDPOINTS (9 Tools — OpenAI / Vapi / Retell)
+# AI VOICE / FUNCTION CALLING TOOLS ENDPOINTS (12 Tools — OpenAI / Vapi / Retell)
 # ---------------------------------------------------------------------------
 @app.get("/api/ai/tools-schema")
 def get_ai_tools_schema():
-    """JSON Schema oficial con las 9 Tools listo para OpenAI Function Calling, Vapi.ai y Retell AI."""
+    """JSON Schema oficial con las 12 Tools listo para OpenAI Function Calling, Vapi.ai y Retell AI."""
     return {
         "provider_compatibility": ["OpenAI Function Calling", "Vapi.ai", "Retell AI"],
         "base_url_hint": "http://localhost:8000",
@@ -1266,7 +2056,7 @@ def get_ai_tools_schema():
                 "type": "function",
                 "function": {
                     "name": "consultar_info_restaurante",
-                    "description": "Obtiene la información actualizada del restaurante (nombre, dirección, referencias de ubicación, horarios por día, métodos de pago aceptados, teléfono de recepción y servicios como terraza, estacionamiento, Wi-Fi y domicilio) para responder dudas frecuentes.",
+                    "description": "Obtiene la información actualizada del restaurante (nombre, dirección, referencias de ubicación, horarios por día, métodos de pago aceptados, teléfono de recepción, servicios y sugerencias de upsell activas).",
                     "endpoint": {"method": "GET", "path": "/api/ai/info-restaurante"},
                     "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
                 },
@@ -1275,9 +2065,28 @@ def get_ai_tools_schema():
                 "type": "function",
                 "function": {
                     "name": "consultar_menu",
-                    "description": "Obtiene únicamente los platillos y bebidas disponibles actualmente agrupados por categoría con precios en MXN.",
+                    "description": "Obtiene únicamente los platillos y bebidas disponibles actualmente con stock por porciones, modificadores/extras con precio, sugerencias de upselling del día y cupones vigentes.",
                     "endpoint": {"method": "GET", "path": "/api/ai/menu"},
                     "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "consultar_historial_cliente",
+                    "description": "Consulta si el número telefónico que llama pertenece a un cliente recurrente con órdenes previas completadas, devolviendo su nombre, número de visitas y su último pedido para saludarlo de forma personalizada y ofrecerle repetir su orden.",
+                    "endpoint": {"method": "GET", "path": "/api/ai/clientes/{telefono}/historial"},
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "telefono": {
+                                "type": "string",
+                                "description": "Número telefónico del cliente que llama.",
+                            }
+                        },
+                        "required": ["telefono"],
+                        "additionalProperties": False,
+                    },
                 },
             },
             {
@@ -1310,13 +2119,13 @@ def get_ai_tools_schema():
                 "type": "function",
                 "function": {
                     "name": "crear_reservacion",
-                    "description": "Registra una reservación telefónica, asigna automáticamente la mesa óptima libre, envía confirmación por WhatsApp/SMS y notifica al POS en tiempo real.",
+                    "description": "Registra una reservación telefónica, asigna automáticamente la mesa óptima libre, envía confirmación por SMS y programa recordatorio automático 1 hora antes.",
                     "endpoint": {"method": "POST", "path": "/api/ai/reservaciones"},
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "cliente_nombre": {"type": "string", "description": "Nombre completo del cliente."},
-                            "telefono": {"type": "string", "description": "Teléfono del cliente para confirmación por WhatsApp/SMS."},
+                            "telefono": {"type": "string", "description": "Teléfono del cliente para confirmación y recordatorio por SMS."},
                             "fecha_hora": {"type": "string", "format": "date-time", "description": "Fecha y hora ISO-8601."},
                             "personas": {"type": "integer", "minimum": 1, "maximum": 20},
                             "notas": {"type": "string", "description": "Preferencias especiales (terraza, silla alta, aniversario)."},
@@ -1349,7 +2158,7 @@ def get_ai_tools_schema():
                 "type": "function",
                 "function": {
                     "name": "cancelar_reservacion",
-                    "description": "Cancela una reservación existente por su ID, libera la mesa asignada regresándola a estado libre, notifica al POS vía WebSocket y envía confirmación de cancelación por WhatsApp/SMS.",
+                    "description": "Cancela una reservación existente por su ID, libera la mesa asignada regresándola a estado libre, notifica al POS vía WebSocket y envía confirmación de cancelación por SMS.",
                     "endpoint": {"method": "PATCH", "path": "/api/ai/reservaciones/{reservacion_id}/cancelar"},
                     "parameters": {
                         "type": "object",
@@ -1367,8 +2176,25 @@ def get_ai_tools_schema():
             {
                 "type": "function",
                 "function": {
+                    "name": "validar_cupon",
+                    "description": "Valida un código de cupón de descuento dictado por el cliente (ej. BIENVENIDO10, RESTO50) contra un subtotal estimado antes de confirmar la orden.",
+                    "endpoint": {"method": "POST", "path": "/api/ai/validar-cupon"},
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "codigo": {"type": "string", "description": "Código promocional dictado por el cliente."},
+                            "subtotal": {"type": "number", "description": "Subtotal estimado en MXN del pedido."},
+                        },
+                        "required": ["codigo", "subtotal"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
                     "name": "crear_orden",
-                    "description": "Crea una orden telefónica (para recoger o a domicilio), valida disponibilidad, calcula totales con IVA en servidor, envía confirmación por WhatsApp/SMS y la manda directo al monitor de cocina.",
+                    "description": "Crea una orden telefónica (para recoger o a domicilio), valida disponibilidad/stock, aplica cupón de descuento o propina si aplica, calcula totales con IVA en servidor, envía SMS con enlace de seguimiento en vivo y la manda directo al monitor de cocina.",
                     "endpoint": {"method": "POST", "path": "/api/ai/ordenes"},
                     "parameters": {
                         "type": "object",
@@ -1382,6 +2208,8 @@ def get_ai_tools_schema():
                                 "enum": ["efectivo", "tarjeta", "transferencia"],
                                 "description": "Método de pago elegido por el cliente (efectivo, tarjeta o transferencia).",
                             },
+                            "codigo_cupon": {"type": "string", "description": "Código de cupón de descuento opcional (ej. BIENVENIDO10)."},
+                            "propina": {"type": "number", "description": "Propina opcional en MXN."},
                             "items": {
                                 "type": "array",
                                 "minItems": 1,
@@ -1392,12 +2220,60 @@ def get_ai_tools_schema():
                                         "nombre_producto": {"type": "string", "description": "Nombre del platillo si no se conoce el ID exacto."},
                                         "cantidad": {"type": "integer", "minimum": 1},
                                         "notas": {"type": "string", "description": "Indicaciones de cocina (ej. sin cebolla, término medio)."},
+                                        "modificadores": {
+                                            "type": "array",
+                                            "description": "Extras o modificadores elegidos (ej. Extra queso cheddar).",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "nombre": {"type": "string"},
+                                                    "precio_extra": {"type": "number"},
+                                                },
+                                                "required": ["nombre"],
+                                            },
+                                        },
                                     },
                                     "required": ["cantidad"],
                                 },
                             },
                         },
                         "required": ["tipo", "cliente_nombre", "telefono", "metodo_pago", "items"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "modificar_orden",
+                    "description": "Modifica un pedido activo por llamada (agregar platillos, quitar platillos o actualizar notas) únicamente mientras la orden siga en estado 'pendiente'. Recalcula totales, actualiza stock y notifica al KDS.",
+                    "endpoint": {"method": "PATCH", "path": "/api/ai/ordenes/{folio}/modificar"},
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "folio": {"type": "string", "description": "Folio de la orden pendiente (ej. ORD-102)."},
+                            "agregar_items": {
+                                "type": "array",
+                                "description": "Platillos adicionales a sumar al pedido.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "nombre_producto": {"type": "string"},
+                                        "cantidad": {"type": "integer", "minimum": 1},
+                                        "notas": {"type": "string"},
+                                    },
+                                    "required": ["nombre_producto", "cantidad"],
+                                },
+                            },
+                            "quitar_productos": {
+                                "type": "array",
+                                "description": "Nombres de platillos a eliminar del pedido.",
+                                "items": {"type": "string"},
+                            },
+                            "actualizar_notas": {"type": "string", "description": "Nota adicional de cocina para el pedido."},
+                            "codigo_cupon": {"type": "string", "description": "Código de cupón opcional para aplicar."},
+                        },
+                        "required": ["folio"],
                         "additionalProperties": False,
                     },
                 },
@@ -1448,6 +2324,7 @@ def get_ai_tools_schema():
 def ai_get_info_restaurante(db: Session = Depends(get_db)):
     """Herramienta FAQ: devuelve la base de conocimiento en vivo desde configuracion_restaurante."""
     cfg = _get_or_init_config(db)
+    upsells_activos = [u for u in (cfg.sugerencias_upsell or []) if u.get("activo", True)]
     return {
         "nombre_restaurante": cfg.nombre_restaurante,
         "direccion_completa": cfg.direccion_completa,
@@ -1456,6 +2333,7 @@ def ai_get_info_restaurante(db: Session = Depends(get_db)):
         "telefono_recepcion": cfg.telefono_recepcion,
         "metodos_pago_aceptados": cfg.metodos_pago_aceptados,
         "servicios_disponibles": cfg.servicios_disponibles,
+        "sugerencias_upsell": upsells_activos,
     }
 
 
@@ -1470,21 +2348,226 @@ def ai_get_menu(db: Session = Depends(get_db)):
     cfg = _get_or_init_config(db)
     agrupado: dict[str, list[dict[str, Any]]] = {}
     for p in disponibles:
-        agrupado.setdefault(p.categoria, []).append(
-            {
-                "id": p.id,
-                "nombre": p.nombre,
-                "descripcion": p.descripcion,
-                "precio_mxn": float(p.precio),
-            }
-        )
+        item_dict: dict[str, Any] = {
+            "id": p.id,
+            "nombre": p.nombre,
+            "descripcion": p.descripcion,
+            "precio_mxn": float(p.precio),
+        }
+        if p.controlar_stock and p.stock_disponible is not None:
+            item_dict["porciones_disponibles"] = p.stock_disponible
+        if p.modificadores:
+            item_dict["modificadores"] = p.modificadores
+        agrupado.setdefault(p.categoria, []).append(item_dict)
+
+    upsells_activos = [u for u in (cfg.sugerencias_upsell or []) if u.get("activo", True)]
+    cupones_activos = db.query(CuponDescuento).filter(CuponDescuento.activo == True).all()  # noqa: E712
     return {
         "restaurante": cfg.nombre_restaurante,
         "moneda": "MXN",
         "total_disponibles": len(disponibles),
         "horarios_por_dia": cfg.horarios_por_dia,
         "categorias": agrupado,
+        "sugerencias_upsell_dia": [
+            {"titulo": u.get("titulo"), "mensaje_sugerido": u.get("mensaje_ia"), "precio_mxn": u.get("precio_sugerido")}
+            for u in upsells_activos
+        ],
+        "cupones_vigentes": [
+            {"codigo": c.codigo, "descripcion": c.descripcion}
+            for c in cupones_activos
+        ],
     }
+
+
+@app.get("/api/ai/clientes/{telefono}/historial")
+def ai_get_cliente_historial(telefono: str, db: Session = Depends(get_db)):
+    """Herramienta Voz IA: Memoria de cliente recurrente por número telefónico (sin bloquear nada)."""
+    key = _phone_key(telefono)
+    if len(key) < 4:
+        return {"es_recurrente": False, "telefono": telefono, "visitas": 0, "mensaje_saludo": None}
+
+    ordenes = (
+        db.query(Orden)
+        .options(joinedload(Orden.detalles).joinedload(DetalleOrden.producto))
+        .filter(Orden.estado != EstadoOrden.cancelada)
+        .order_by(desc(Orden.created_at))
+        .all()
+    )
+    matches = [o for o in ordenes if o.telefono and _phone_key(o.telefono) == key]
+    if not matches:
+        return {"es_recurrente": False, "telefono": telefono, "visitas": 0, "mensaje_saludo": None}
+
+    ultima = matches[0]
+    ultimo_items = [
+        {
+            "producto_id": d.producto_id,
+            "nombre_producto": d.producto.nombre if d.producto else "",
+            "cantidad": d.cantidad,
+            "notas": d.notas,
+        }
+        for d in ultima.detalles
+    ]
+    resumen_ultimo = ", ".join(f"{it['cantidad']} {it['nombre_producto']}" for it in ultimo_items)
+    return {
+        "es_recurrente": True,
+        "telefono": telefono,
+        "cliente_nombre": ultima.cliente_nombre,
+        "visitas": len(matches),
+        "ultimo_folio": ultima.folio,
+        "ultimo_tipo": ultima.tipo.value,
+        "ultimo_metodo_pago": ultima.metodo_pago.value,
+        "ultimo_pedido_items": ultimo_items,
+        "resumen_ultimo_pedido": resumen_ultimo,
+        "saludo_sugerido": f"¡Hola de nuevo {ultima.cliente_nombre}! Qué gusto escucharte otra vez. ¿Deseas repetir tu último pedido de {resumen_ultimo} o pedir algo diferente hoy?",
+    }
+
+
+@app.post("/api/ai/validar-cupon", response_model=ValidarCuponResponse)
+def ai_validar_cupon(body: ValidarCuponRequest, db: Session = Depends(get_db)):
+    valido, desc_amt, msg, cupon = evaluate_coupon(db, body.codigo, Decimal(str(body.subtotal)))
+    return ValidarCuponResponse(
+        valido=valido,
+        codigo=body.codigo.strip().upper(),
+        descuento=float(desc_amt),
+        mensaje=msg,
+        cupon=CuponOut.model_validate(cupon) if cupon else None,
+    )
+
+
+@app.patch("/api/ai/ordenes/{folio}/modificar", response_model=OrdenOut)
+async def ai_modificar_orden(
+    folio: str,
+    body: OrdenModificarAIRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    """Herramienta Voz IA: modifica una orden activa mientras siga en estado 'pendiente'."""
+    raw = folio.strip().upper().replace("#", "")
+    if raw.isdigit():
+        raw = f"ORD-{raw}"
+    orden = (
+        db.query(Orden)
+        .options(joinedload(Orden.detalles).joinedload(DetalleOrden.producto), joinedload(Orden.mesa))
+        .filter(func.upper(Orden.folio) == raw)
+        .first()
+    )
+    if not orden:
+        raise HTTPException(status_code=404, detail=f"No se encontró la orden '{folio}'.")
+    if orden.estado != EstadoOrden.pendiente:
+        raise HTTPException(
+            status_code=409,
+            detail=f"La orden {orden.folio} ya está en estado '{orden.estado.value}' y no puede modificarse automáticamente. Te puedo comunicar con recepción.",
+        )
+
+    touched_products: list[Producto] = []
+
+    # 1. Quitar productos solicitados
+    for rem_name in body.quitar_productos:
+        rn = _norm(rem_name)
+        for det in list(orden.detalles):
+            p_name = _norm(det.producto.nombre if det.producto else "")
+            if rn and (rn in p_name or p_name in rn):
+                if det.producto and det.producto.controlar_stock:
+                    det.producto.stock_disponible = int(det.producto.stock_disponible or 0) + int(det.cantidad)
+                    det.producto.disponible = True
+                    touched_products.append(det.producto)
+                orden.detalles.remove(det)
+                break
+
+    # 2. Agregar nuevos artículos
+    for add_item in body.agregar_items:
+        prod = _resolve_producto(db, add_item.producto_id, add_item.nombre_producto)
+        if not prod.disponible:
+            raise HTTPException(status_code=400, detail=f"El producto '{prod.nombre}' se encuentra agotado.")
+        if consume_stock_for_item(prod, add_item.cantidad):
+            touched_products.append(prod)
+        mods_resolved, extra_unit = _resolve_item_modifiers(prod, [m.model_dump() for m in add_item.modificadores])
+        unit_price = _q2(Decimal(prod.precio) + extra_unit)
+        line_sub = _q2(unit_price * add_item.cantidad)
+        orden.detalles.append(
+            DetalleOrden(
+                producto_id=prod.id,
+                cantidad=add_item.cantidad,
+                precio_unitario=unit_price,
+                notas=add_item.notas,
+                modificadores=mods_resolved,
+                subtotal=line_sub,
+            )
+        )
+
+    if not orden.detalles:
+        raise HTTPException(status_code=400, detail="La orden no puede quedar sin platillos.")
+
+    # 3. Actualizar notas generales en primer platillo si se solicitó
+    if body.actualizar_notas and body.actualizar_notas.strip():
+        first_det = orden.detalles[0]
+        prev_nota = (first_det.notas or "").strip()
+        first_det.notas = f"{prev_nota} · {body.actualizar_notas.strip()}" if prev_nota else body.actualizar_notas.strip()
+
+    raw_sum = sum((Decimal(d.subtotal) for d in orden.detalles), Decimal("0.00"))
+    descuento_amt = Decimal(orden.descuento or 0)
+    if body.codigo_cupon and body.codigo_cupon.strip():
+        valido, desc_calc, msg_cup, cupon_obj = evaluate_coupon(db, body.codigo_cupon, raw_sum)
+        if not valido or cupon_obj is None:
+            raise HTTPException(status_code=400, detail=msg_cup)
+        descuento_amt = desc_calc
+        orden.codigo_cupon = cupon_obj.codigo
+        cupon_obj.usos_actuales += 1
+    elif orden.codigo_cupon:
+        valido, desc_calc, _, _ = evaluate_coupon(db, orden.codigo_cupon, raw_sum)
+        descuento_amt = desc_calc if valido else Decimal("0.00")
+
+    subtotal, descuento_amt, impuestos, total = _recalculate_order_totals(
+        raw_sum=raw_sum,
+        iva_incluido=orden.iva_incluido,
+        descuento=descuento_amt,
+        propina=Decimal(orden.propina or 0),
+    )
+    orden.subtotal = subtotal
+    orden.descuento = descuento_amt
+    orden.impuestos = impuestos
+    orden.total = total
+
+    log_auditoria(
+        db,
+        empleado_nombre="RestoVoice AI",
+        empleado_rol="ia",
+        accion="modificar_orden",
+        entidad="orden",
+        referencia_id=orden.folio,
+        detalle=f"Modificación telefónica de {orden.folio} · Nuevo total ${float(total):.2f} MXN",
+    )
+
+    cfg = _get_or_init_config(db)
+    db.commit()
+    db.refresh(orden)
+    orden = (
+        db.query(Orden)
+        .options(joinedload(Orden.detalles).joinedload(DetalleOrden.producto), joinedload(Orden.mesa))
+        .filter(Orden.id == orden.id)
+        .first()
+    )
+    assert orden is not None
+    out = _serialize_orden(orden, base_url=cfg.public_base_url)
+
+    if orden.telefono:
+        background_tasks.add_task(
+            _bg_send_order_status_update,
+            folio=orden.folio,
+            cliente_nombre=orden.cliente_nombre,
+            telefono=orden.telefono,
+            estado="modificada",
+            tipo=orden.tipo.value,
+            restaurante=cfg.nombre_restaurante,
+            tracking_url=out.tracking_url,
+        )
+
+    await ws_manager.broadcast("orden_actualizada", out.model_dump(mode="json"))
+    await ws_manager.broadcast_tracking(orden.folio, serialize_public_tracking(orden, cfg))
+    for tp in touched_products:
+        await ws_manager.broadcast("producto_actualizado", ProductoOut.model_validate(tp).model_dump(mode="json"))
+    await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+    return out
 
 
 @app.get("/api/ai/disponibilidad")
@@ -1641,7 +2724,7 @@ async def ai_create_orden(
         cliente_nombre=body.cliente_nombre,
         items=[i.model_dump() for i in body.items],
     )
-    orden = _build_and_save_order(
+    orden, touched_products = _build_and_save_order(
         db,
         tipo=body.tipo,
         mesa_id=body.mesa_id,
@@ -1653,13 +2736,17 @@ async def ai_create_orden(
         pagada=False,
         origen=OrigenOrden.voz_ia,
         items=[i.model_dump() for i in body.items],
+        propina=body.propina,
+        codigo_cupon=body.codigo_cupon,
+        empleado_nombre="RestoVoice AI",
+        empleado_rol="ia",
     )
     orden.whatsapp_enviado = True
     db.commit()
     db.refresh(orden)
 
-    out = _serialize_orden(orden)
     cfg = _get_or_init_config(db)
+    out = _serialize_orden(orden, base_url=cfg.public_base_url)
     resumen_items = ", ".join(f"{d.cantidad}x {d.producto_nombre}" for d in out.detalles)
     background_tasks.add_task(
         _bg_send_order_confirmation,
@@ -1670,9 +2757,12 @@ async def ai_create_orden(
         resumen_items=resumen_items,
         total=float(orden.total),
         restaurante=cfg.nombre_restaurante,
+        tracking_url=out.tracking_url,
     )
 
     await ws_manager.broadcast("nueva_orden", out.model_dump(mode="json"))
+    for tp in touched_products:
+        await ws_manager.broadcast("producto_actualizado", ProductoOut.model_validate(tp).model_dump(mode="json"))
     if orden.mesa:
         await ws_manager.broadcast("mesa_actualizada", _serialize_mesa(db, orden.mesa).model_dump(mode="json"))
 
@@ -1957,6 +3047,10 @@ async def ai_simular_llamada(
     if not escenario or escenario == "libre":
         if any(k in p_norm for k in ["humano", "persona", "gerente", "recepcion", "encargado", "queja", "evento privado", "pasame con"]):
             escenario = "transferir_humano"
+        elif any(k in p_norm for k in ["modificar", "agregale", "agrega a mi orden", "cambiar mi pedido", "quitar de mi orden"]):
+            escenario = "modificar_orden"
+        elif any(k in p_norm for k in ["repetir", "lo mismo de siempre", "ultimo pedido", "cliente frecuente"]):
+            escenario = "cliente_recurrente"
         elif any(k in p_norm for k in ["cancelar", "cancela"]) and any(k in p_norm for k in ["reserva", "reservacion", "mesa"]):
             escenario = "cancelar_reservacion"
         elif any(k in p_norm for k in ["direccion", "ubicacion", "donde estan", "estacionamiento", "wifi", "wi fi", "terraza", "horario", "horarios", "metodos de pago", "aceptan tarjeta"]):
@@ -1971,6 +3065,127 @@ async def ai_simular_llamada(
             escenario = "consultar_menu"
         else:
             escenario = "pedido_pickup"
+
+    # --- ESCENARIO 0A: MEMORIA DE CLIENTE RECURRENTE ---
+    if escenario == "cliente_recurrente":
+        hist = ai_get_cliente_historial(body.telefono, db)
+        herramientas = ["consultar_historial_cliente"]
+        transcripcion.append(
+            {
+                "rol": "tool",
+                "tool_name": "consultar_historial_cliente",
+                "texto": (
+                    f"GET /api/ai/clientes/{body.telefono}/historial → Cliente frecuente: {hist.get('cliente_nombre')} ({hist.get('visitas')} visitas)."
+                    if hist.get("es_recurrente")
+                    else f"GET /api/ai/clientes/{body.telefono}/historial → Cliente nuevo."
+                ),
+                "tool_result": hist,
+                "hora": hora_actual,
+            }
+        )
+        if hist.get("es_recurrente"):
+            respuesta_ia = hist["saludo_sugerido"]
+        else:
+            respuesta_ia = "Bienvenido por primera vez a nuestro restaurante. ¿Qué se te antoja ordenar hoy?"
+        transcripcion.append({"rol": "ia", "texto": respuesta_ia, "hora": hora_actual})
+        ll = RegistroLlamada(
+            telefono=body.telefono,
+            duracion_segundos=35,
+            intencion="Cliente Recurrente IA",
+            herramientas_usadas=herramientas,
+            referencia_id=hist.get("ultimo_folio"),
+            transcripcion=transcripcion,
+        )
+        db.add(ll)
+        db.commit()
+        db.refresh(ll)
+        ll_out = RegistroLlamadaOut.model_validate(ll)
+        await ws_manager.broadcast("nueva_llamada", ll_out.model_dump(mode="json"))
+        await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+        return SimularLlamadaResponse(
+            ok=bool(hist.get("es_recurrente")),
+            intencion="Cliente Recurrente IA",
+            herramientas_usadas=herramientas,
+            referencia_id=hist.get("ultimo_folio"),
+            resumen_accion=respuesta_ia,
+            llamada=ll_out,
+            datos_creados=hist,
+        )
+
+    # --- ESCENARIO 0B: MODIFICAR PEDIDO ACTIVO PENDIENTE ---
+    if escenario == "modificar_orden":
+        m_folio = re.search(r"(?:ord[-\s]?|#)(\d{2,4})", prompt, flags=re.IGNORECASE)
+        target_folio = f"ORD-{m_folio.group(1)}" if m_folio else None
+        if not target_folio:
+            pend = db.query(Orden).filter(Orden.estado == EstadoOrden.pendiente).order_by(desc(Orden.created_at)).first()
+            target_folio = pend.folio if pend else "ORD-102"
+        add_items = _extract_order_items(prompt)
+        herramientas = ["modificar_orden"]
+        try:
+            updated_ord = await ai_modificar_orden(
+                target_folio,
+                OrdenModificarAIRequest(
+                    agregar_items=[
+                        {"nombre_producto": i["nombre_producto"], "cantidad": i["cantidad"], "notas": i.get("notas")}
+                        for i in add_items
+                    ],
+                    actualizar_notas="Modificado por llamada IA",
+                ),
+                background_tasks,
+                db,
+            )
+            transcripcion.append(
+                {
+                    "rol": "tool",
+                    "tool_name": "modificar_orden",
+                    "texto": f"PATCH /api/ai/ordenes/{target_folio}/modificar → Actualizada (${updated_ord.total:.2f} MXN).",
+                    "tool_result": updated_ord.model_dump(mode="json"),
+                    "hora": hora_actual,
+                }
+            )
+            respuesta_ia = (
+                f"Listo, actualicé tu orden {updated_ord.folio} mientras sigue pendiente en cocina. "
+                f"El nuevo total es de ${updated_ord.total:.2f} MXN y ya actualizamos tu enlace de seguimiento."
+            )
+            ok_flag = True
+            created_data = updated_ord.model_dump(mode="json")
+        except HTTPException as exc:
+            transcripcion.append(
+                {
+                    "rol": "tool",
+                    "tool_name": "modificar_orden",
+                    "texto": f"PATCH /api/ai/ordenes/{target_folio}/modificar → {exc.detail}",
+                    "hora": hora_actual,
+                }
+            )
+            respuesta_ia = exc.detail
+            ok_flag = False
+            created_data = None
+        transcripcion.append({"rol": "ia", "texto": respuesta_ia, "hora": hora_actual})
+        ll = RegistroLlamada(
+            telefono=body.telefono,
+            duracion_segundos=42,
+            intencion="Modificar Pedido IA",
+            herramientas_usadas=herramientas,
+            referencia_id=target_folio,
+            whatsapp_enviado=ok_flag,
+            transcripcion=transcripcion,
+        )
+        db.add(ll)
+        db.commit()
+        db.refresh(ll)
+        ll_out = RegistroLlamadaOut.model_validate(ll)
+        await ws_manager.broadcast("nueva_llamada", ll_out.model_dump(mode="json"))
+        await ws_manager.broadcast("metricas_actualizadas", _compute_metrics(db).model_dump(mode="json"))
+        return SimularLlamadaResponse(
+            ok=ok_flag,
+            intencion="Modificar Pedido IA",
+            herramientas_usadas=herramientas,
+            referencia_id=target_folio,
+            resumen_accion=respuesta_ia,
+            llamada=ll_out,
+            datos_creados=created_data,
+        )
 
     # --- ESCENARIO 1: TRANSFERIR A HUMANO ---
     if escenario == "transferir_humano":
@@ -2380,21 +3595,43 @@ async def ai_simular_llamada(
             datos_creados=res_out.model_dump(mode="json"),
         )
 
-    # --- ESCENARIO 7: PEDIDO PICKUP O DOMICILIO ---
+    # --- ESCENARIO 7: PEDIDO PICKUP O DOMICILIO (con soporte de cupón y upsell IA) ---
     tipo_orden = TipoOrden.domicilio if any(k in p_norm for k in ["domicilio", "enviar", "casa", "entrega"]) else TipoOrden.recoger
     cliente = _extract_client_name(prompt, default="Carlos Vega")
     items = _extract_order_items(prompt)
     direccion = "Av. Álvaro Obregón 142, Roma Norte" if tipo_orden == TipoOrden.domicilio else None
+
+    # Detectar cupón dictado en el prompt (ej. BIENVENIDO10, RESTO50, VIP15)
+    detected_coupon: Optional[str] = None
+    m_cup = re.search(r"(?:cupon|cupón|codigo|código)\s+([A-Z0-9]{4,20})", prompt, flags=re.IGNORECASE)
+    if m_cup:
+        detected_coupon = m_cup.group(1).upper()
+    else:
+        for known_c in db.query(CuponDescuento).filter(CuponDescuento.activo == True).all():  # noqa: E712
+            if known_c.codigo.lower() in prompt.lower():
+                detected_coupon = known_c.codigo
+                break
 
     herramientas = ["consultar_menu"]
     transcripcion.append(
         {
             "rol": "tool",
             "tool_name": "consultar_menu",
-            "texto": f"GET /api/ai/menu → Verificando disponibilidad de {len(items)} artículo(s).",
+            "texto": f"GET /api/ai/menu → Verificando stock, modificadores y upsell para {len(items)} artículo(s).",
             "hora": hora_actual,
         }
     )
+
+    if detected_coupon:
+        herramientas.append("validar_cupon")
+        transcripcion.append(
+            {
+                "rol": "tool",
+                "tool_name": "validar_cupon",
+                "texto": f"POST /api/ai/validar-cupon → Validando cupón {detected_coupon}.",
+                "hora": hora_actual,
+            }
+        )
 
     try:
         orden_out = await ai_create_orden(
@@ -2403,6 +3640,8 @@ async def ai_simular_llamada(
                 cliente_nombre=cliente,
                 telefono=body.telefono,
                 direccion_entrega=direccion,
+                metodo_pago=MetodoPago.tarjeta if "tarjeta" in p_norm else (MetodoPago.transferencia if "transfer" in p_norm else MetodoPago.efectivo),
+                codigo_cupon=detected_coupon,
                 items=items,
                 registrar_llamada=False,
             ),
@@ -2462,9 +3701,12 @@ async def ai_simular_llamada(
         }
     )
     modalidad_txt = "para recoger en barra" if tipo_orden == TipoOrden.recoger else "a domicilio"
+    cupon_txt = f" con cupón {orden_out.codigo_cupon} (-${orden_out.descuento:.2f} MXN)" if orden_out.codigo_cupon else ""
+    upsell_activo = next((u for u in (cfg.sugerencias_upsell or []) if u.get("activo", True)), None)
+    upsell_hint = f" Sugerencia del día: {upsell_activo['mensaje_ia']}" if upsell_activo else ""
     respuesta_ia = (
-        f"¡Perfecto {cliente}! Registré tu orden {orden_out.folio} {modalidad_txt} con {resumen_items}. "
-        f"El total con IVA es de ${orden_out.total:.2f} MXN, ya está en cocina y te envié la confirmación por WhatsApp."
+        f"¡Perfecto {cliente}! Registré tu orden {orden_out.folio} {modalidad_txt} con {resumen_items}{cupon_txt}. "
+        f"El total es de ${orden_out.total:.2f} MXN y ya te envié por SMS tu enlace de seguimiento en vivo.{upsell_hint}"
     )
     transcripcion.append({"rol": "ia", "texto": respuesta_ia, "hora": hora_actual})
 
@@ -2550,6 +3792,8 @@ def _convert_vapi_messages(raw_messages: list[dict[str, Any]]) -> tuple[list[dic
 def _infer_vapi_intent(tools_used: list[str], fallback: str = "Llamada Telefónica IA") -> str:
     if "transferir_humano" in tools_used:
         return "Transferencia a Humano"
+    if "modificar_orden" in tools_used:
+        return "Modificar Pedido IA"
     if "crear_orden" in tools_used:
         return "Pedido Telefónico IA"
     if "cancelar_reservacion" in tools_used:
@@ -2558,6 +3802,8 @@ def _infer_vapi_intent(tools_used: list[str], fallback: str = "Llamada Telefóni
         return "Reservación"
     if "consultar_estado_orden" in tools_used:
         return "Consulta Estado Orden"
+    if "consultar_historial_cliente" in tools_used:
+        return "Cliente Recurrente IA"
     if "consultar_info_restaurante" in tools_used:
         return "FAQ / Info Restaurante"
     if "consultar_menu" in tools_used:
@@ -2681,6 +3927,16 @@ async def vapi_unified_webhook(
                 res_data: Any = ai_get_info_restaurante(db)
             elif name == "consultar_menu":
                 res_data = ai_get_menu(db)
+            elif name == "consultar_historial_cliente":
+                res_data = ai_get_cliente_historial(str(args.get("telefono") or caller_phone), db)
+            elif name == "validar_cupon":
+                res_data = ai_validar_cupon(
+                    ValidarCuponRequest(
+                        codigo=str(args.get("codigo") or ""),
+                        subtotal=float(args.get("subtotal") or 0),
+                    ),
+                    db,
+                ).model_dump(mode="json")
             elif name == "consultar_disponibilidad":
                 res_data = ai_check_disponibilidad(
                     fecha_hora=str(args.get("fecha_hora") or datetime.now(timezone.utc).isoformat()),
@@ -2713,11 +3969,21 @@ async def vapi_unified_webhook(
                     telefono=str(args.get("telefono") or caller_phone),
                     direccion_entrega=args.get("direccion_entrega"),
                     metodo_pago=mp_enum,
+                    codigo_cupon=args.get("codigo_cupon"),
+                    propina=float(args.get("propina") or 0),
                     items=args.get("items") or [],
                     registrar_llamada=True,
                     transcripcion=live_transcript or None,
                 )
                 res_data = (await ai_create_orden(req_ord, background_tasks, db)).model_dump(mode="json")
+            elif name == "modificar_orden":
+                req_mod = OrdenModificarAIRequest(
+                    agregar_items=args.get("agregar_items") or [],
+                    quitar_productos=args.get("quitar_productos") or [],
+                    actualizar_notas=args.get("actualizar_notas"),
+                    codigo_cupon=args.get("codigo_cupon"),
+                )
+                res_data = (await ai_modificar_orden(str(args.get("folio") or ""), req_mod, background_tasks, db)).model_dump(mode="json")
             elif name == "consultar_estado_orden":
                 res_data = ai_get_orden_status(str(args.get("folio_o_telefono") or caller_phone), db)
             elif name == "transferir_humano":

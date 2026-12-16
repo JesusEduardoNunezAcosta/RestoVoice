@@ -5,8 +5,20 @@ export type TipoOrden = 'mesa' | 'recoger' | 'domicilio';
 export type MetodoPago = 'efectivo' | 'tarjeta' | 'transferencia' | 'pendiente';
 export type EstadoOrden = 'pendiente' | 'preparando' | 'lista' | 'entregada' | 'cancelada';
 export type OrigenOrden = 'voz_ia' | 'pos_manual';
+export type RolEmpleado = 'admin' | 'cajero' | 'mesero' | 'cocina';
+export type TipoDescuento = 'porcentaje' | 'monto_fijo';
 
-export type ActiveView = 'pos' | 'kds' | 'mesas' | 'llamadas' | 'config';
+export type ActiveView = 'pos' | 'kds' | 'mesas' | 'llamadas' | 'analitica' | 'menu' | 'config';
+
+export interface UpsellSugerencia {
+  id: string;
+  titulo: string;
+  descripcion: string;
+  producto_id?: number | null;
+  precio_sugerido?: number | null;
+  mensaje_ia: string;
+  activo: boolean;
+}
 
 export interface ConfiguracionRestaurante {
   id: number;
@@ -17,7 +29,63 @@ export interface ConfiguracionRestaurante {
   telefono_recepcion: string;
   metodos_pago_aceptados: string[];
   servicios_disponibles: Record<string, boolean>;
+  sugerencias_upsell: UpsellSugerencia[];
+  public_base_url: string;
   updated_at: string;
+}
+
+export interface Empleado {
+  id: number;
+  nombre: string;
+  rol: RolEmpleado;
+  pin: string;
+  activo: boolean;
+  created_at: string;
+}
+
+export interface PermisosRol {
+  puede_pos: boolean;
+  puede_kds: boolean;
+  puede_mesas: boolean;
+  puede_llamadas: boolean;
+  puede_analitica: boolean;
+  puede_menu: boolean;
+  puede_config: boolean;
+  puede_cancelar_comanda: boolean;
+  puede_corte_caja: boolean;
+  puede_editar_precios: boolean;
+}
+
+export interface PinLoginResponse {
+  ok: boolean;
+  empleado: Empleado;
+  permisos: PermisosRol;
+}
+
+export interface CuponDescuento {
+  id: number;
+  codigo: string;
+  descripcion: string;
+  tipo: TipoDescuento;
+  valor: number;
+  monto_minimo: number;
+  activo: boolean;
+  usos_actuales: number;
+  usos_maximos?: number | null;
+  created_at: string;
+}
+
+export interface ValidarCuponResponse {
+  valido: boolean;
+  codigo: string;
+  descuento: number;
+  mensaje: string;
+  cupon?: CuponDescuento | null;
+}
+
+export interface ModificadorItem {
+  nombre: string;
+  precio_extra: number;
 }
 
 export interface NotificacionEnviada {
@@ -71,6 +139,9 @@ export interface Producto {
   categoria: string;
   precio: number;
   disponible: boolean;
+  controlar_stock: boolean;
+  stock_disponible?: number | null;
+  modificadores: ModificadorItem[];
 }
 
 export interface Mesa {
@@ -93,6 +164,7 @@ export interface DetalleOrden {
   cantidad: number;
   precio_unitario: number;
   notas?: string | null;
+  modificadores: ModificadorItem[];
   subtotal: number;
 }
 
@@ -107,15 +179,56 @@ export interface Orden {
   direccion_entrega?: string | null;
   metodo_pago: MetodoPago;
   subtotal: number;
+  descuento: number;
+  codigo_cupon?: string | null;
   impuestos: number;
+  propina: number;
   total: number;
   iva_incluido: boolean;
   estado: EstadoOrden;
   pagada: boolean;
   origen: OrigenOrden;
   whatsapp_enviado: boolean;
+  empleado_nombre?: string | null;
+  empleado_rol?: string | null;
+  cancelado_por?: string | null;
+  motivo_cancelacion?: string | null;
+  tracking_url?: string | null;
   created_at: string;
   detalles: DetalleOrden[];
+}
+
+export interface PublicTrackingOrder {
+  folio: string;
+  restaurante: string;
+  direccion_restaurante: string;
+  telefono_restaurante: string;
+  cliente_nombre: string;
+  tipo: TipoOrden;
+  mesa_numero?: number | null;
+  estado: EstadoOrden;
+  paso_actual: number;
+  estado_titulo: string;
+  tiempo_estimado: string;
+  minutos_transcurridos: number;
+  metodo_pago: MetodoPago;
+  pagada: boolean;
+  subtotal: number;
+  descuento: number;
+  codigo_cupon?: string | null;
+  impuestos: number;
+  propina: number;
+  total: number;
+  motivo_cancelacion?: string | null;
+  created_at: string;
+  items: Array<{
+    cantidad: number;
+    nombre: string;
+    precio_unitario: number;
+    subtotal: number;
+    notas?: string | null;
+    modificadores: ModificadorItem[];
+  }>;
 }
 
 export interface Reservacion {
@@ -131,6 +244,8 @@ export interface Reservacion {
   estado: EstadoReservacion;
   notas?: string | null;
   whatsapp_enviado: boolean;
+  recordatorio_enviado: boolean;
+  recordatorio_enviado_at?: string | null;
   created_at: string;
 }
 
@@ -166,11 +281,66 @@ export interface MetricasTurno {
   ticket_promedio: number;
 }
 
+export interface AnaliticaResumen {
+  totales_turno: {
+    ventas_totales: number;
+    ventas_pagadas: number;
+    por_cobrar: number;
+    propinas: number;
+    descuentos: number;
+    total_ordenes: number;
+    ordenes_pagadas: number;
+    ordenes_canceladas: number;
+    ticket_promedio: number;
+    llamadas_ia: number;
+    tasa_conversion_ia: number;
+  };
+  por_metodo_pago: Array<{ metodo: string; label: string; total: number; ordenes: number }>;
+  origen_ordenes: {
+    voz_ia: { ordenes: number; ingresos: number; porcentaje: number };
+    pos_manual: { ordenes: number; ingresos: number; porcentaje: number };
+  };
+  ventas_por_hora: Array<{ hora: string; hora_num: number; ventas: number; ordenes: number }>;
+  top_platillos: Array<{ producto_id: number; nombre: string; categoria: string; unidades: number; ingresos: number }>;
+}
+
+export interface CorteCaja {
+  id: number;
+  folio_corte: string;
+  empleado_nombre: string;
+  empleado_rol: string;
+  total_ventas: number;
+  total_propinas: number;
+  total_descuentos: number;
+  total_efectivo: number;
+  total_tarjeta: number;
+  total_transferencia: number;
+  ordenes_pagadas: number;
+  ordenes_canceladas: number;
+  ordenes_ia: number;
+  ordenes_pos: number;
+  notas?: string | null;
+  created_at: string;
+}
+
+export interface RegistroAuditoria {
+  id: number;
+  empleado_nombre: string;
+  empleado_rol: string;
+  accion: string;
+  entidad: string;
+  referencia_id?: string | null;
+  detalle: string;
+  created_at: string;
+}
+
 export interface CartItem {
+  key: string;
   producto: Producto;
   cantidad: number;
   notas: string;
   notasOpen: boolean;
+  modificadores: ModificadorItem[];
 }
 
 export interface ToastNotification {

@@ -83,3 +83,28 @@
 .animate-fade-in-up {
   animation: fadeInUp 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
+
+/* Impresión optimizada para ticket térmico (58mm/80mm) y reporte de Corte de Caja PDF */
+@media print {
+  body * {
+    visibility: hidden !important;
+  }
+  .print-area,
+  .print-area * {
+    visibility: visible !important;
+  }
+  .print-area {
+    position: fixed !important;
+    inset: 0 !important;
+    margin: 0 auto !important;
+    padding: 8px !important;
+    background: #ffffff !important;
+    box-shadow: none !important;
+    border: none !important;
+    width: auto !important;
+    max-width: 100% !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+}

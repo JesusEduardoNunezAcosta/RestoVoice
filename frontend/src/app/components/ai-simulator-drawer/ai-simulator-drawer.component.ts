@@ -269,10 +269,26 @@ export class AiSimulatorDrawerComponent {
     return [
       {
         id: 'pickup',
-        titulo: 'Pedido Pickup por Teléfono (+ WhatsApp)',
-        subtitulo: 'Crea orden IA + entra al KDS en vivo + WhatsApp',
+        titulo: 'Pedido Pickup con Cupón BIENVENIDO10 + Upsell',
+        subtitulo: 'Valida cupón, descuenta stock, genera tracking SMS y ofrece upsell',
         escenario: 'pedido_pickup',
-        prompt: 'Pedir 2 hamburguesas término medio sin cebolla y unas papas trufadas para recoger a nombre de Carlos',
+        prompt: 'Pedir 2 hamburguesas término medio sin cebolla y unas papas trufadas para recoger a nombre de Carlos con cupón BIENVENIDO10 pagando con tarjeta',
+        telefono: '+52 55 4821 9034',
+      },
+      {
+        id: 'recurrente',
+        titulo: 'Memoria de Cliente Recurrente (Carlos Morales)',
+        subtitulo: 'Consulta historial por teléfono y ofrece repetir último pedido',
+        escenario: 'cliente_recurrente',
+        prompt: 'Hola, quiero repetir lo mismo de siempre de mi último pedido',
+        telefono: '+52 55 4412 8890',
+      },
+      {
+        id: 'modificar',
+        titulo: 'Modificar Pedido Activo Pendiente por Llamada',
+        subtitulo: 'Agrega una horchata y nota a una comanda en estado pendiente',
+        escenario: 'modificar_orden',
+        prompt: 'Hola, quiero modificar mi orden pendiente y agregar 2 aguas de horchata por favor',
         telefono: '+52 55 4821 9034',
       },
       {

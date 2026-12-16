@@ -4,21 +4,32 @@ import { firstValueFrom } from 'rxjs';
 import {
   ActiveView,
   AlertaTransferencia,
+  AnaliticaResumen,
   AntiTrollDataset,
   ConfiguracionRestaurante,
+  CorteCaja,
+  CuponDescuento,
+  Empleado,
   EstadoOrden,
   Mesa,
   MetodoPago,
   MetricasTurno,
+  ModificadorItem,
   NotificacionEnviada,
   Orden,
+  PermisosRol,
+  PinLoginResponse,
   Producto,
+  RegistroAuditoria,
   RegistroLlamada,
   ReporteNombreTroll,
   Reservacion,
+  RolEmpleado,
   SimularLlamadaResponse,
+  TipoDescuento,
   TipoOrden,
   ToastNotification,
+  ValidarCuponResponse,
 } from '../models/pos.models';
 
 export interface PosTablePrefill {
@@ -26,6 +37,19 @@ export interface PosTablePrefill {
   clienteNombre?: string;
   telefono?: string;
 }
+
+const DEFAULT_ADMIN_PERMS: PermisosRol = {
+  puede_pos: true,
+  puede_kds: true,
+  puede_mesas: true,
+  puede_llamadas: true,
+  puede_analitica: true,
+  puede_menu: true,
+  puede_config: true,
+  puede_cancelar_comanda: true,
+  puede_corte_caja: true,
+  puede_editar_precios: true,
+};
 
 @Injectable({ providedIn: 'root' })
 export class PosStoreService {
@@ -47,6 +71,13 @@ export class PosStoreService {
   readonly posPrefill = signal<PosTablePrefill | null>(null);
   readonly alertaTransferenciaActiva = signal<AlertaTransferencia | null>(null);
 
+  // Modales globales v2.0 (Ticket Térmico QR, División de Cuenta, Tracking Preview, PIN Lock)
+  readonly thermalTicketOrder = signal<Orden | null>(null);
+  readonly splitBillOrder = signal<Orden | null>(null);
+  readonly pinLockOpen = signal<boolean>(true);
+  readonly currentEmpleado = signal<Empleado | null>(null);
+  readonly currentPermisos = signal<PermisosRol>(DEFAULT_ADMIN_PERMS);
+
   // Datos reactivos del dominio
   readonly productos = signal<Producto[]>([]);
   readonly mesas = signal<Mesa[]>([]);
@@ -56,6 +87,11 @@ export class PosStoreService {
   readonly notificaciones = signal<NotificacionEnviada[]>([]);
   readonly configuracion = signal<ConfiguracionRestaurante | null>(null);
   readonly antiTrollDataset = signal<AntiTrollDataset | null>(null);
+  readonly cupones = signal<CuponDescuento[]>([]);
+  readonly empleados = signal<Empleado[]>([]);
+  readonly analitica = signal<AnaliticaResumen | null>(null);
+  readonly cortesCaja = signal<CorteCaja[]>([]);
+  readonly auditoria = signal<RegistroAuditoria[]>([]);
   readonly aiToolsSchema = signal<Record<string, unknown> | null>(null);
   readonly metricas = signal<MetricasTurno>({
     ventas_dia: 0,
@@ -87,6 +123,22 @@ export class PosStoreService {
 
   async init(): Promise<void> {
     this.loading.set(true);
+    // Restaurar sesión PIN si ya se inició en esta pestaña
+    try {
+      const saved = sessionStorage.getItem('restovoice_staff_session');
+      if (saved) {
+        const parsed = JSON.parse(saved) as PinLoginResponse;
+        if (parsed?.empleado && parsed?.permisos) {
+          this.currentEmpleado.set(parsed.empleado);
+          this.currentPermisos.set(parsed.permisos);
+          this.pinLockOpen.set(false);
+          this.ensureAllowedView(parsed.permisos);
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+
     try {
       await Promise.all([
         this.loadProductos(),
@@ -97,6 +149,11 @@ export class PosStoreService {
         this.loadNotificaciones(),
         this.loadConfiguracion(),
         this.loadAntiTrollDataset(),
+        this.loadCupones(),
+        this.loadEmpleados(),
+        this.loadAnalitica(),
+        this.loadCortesCaja(),
+        this.loadAuditoria(),
         this.loadMetricas(),
         this.loadAiToolsSchema(),
       ]);
@@ -123,22 +180,18 @@ export class PosStoreService {
     }
     try {
       this.ws = new WebSocket(this.getWsUrl());
-      this.ws.onopen = () => {
-        this.wsConnected.set(true);
-      };
+      this.ws.onopen = () => this.wsConnected.set(true);
       this.ws.onclose = () => {
         this.wsConnected.set(false);
         this.scheduleReconnect();
       };
-      this.ws.onerror = () => {
-        this.wsConnected.set(false);
-      };
+      this.ws.onerror = () => this.wsConnected.set(false);
       this.ws.onmessage = (event) => {
         try {
           const payload = JSON.parse(event.data);
           this.handleWsEvent(payload.event, payload.data);
         } catch {
-          // ignore malformed messages
+          // ignore malformed
         }
       };
     } catch {
@@ -159,6 +212,7 @@ export class PosStoreService {
       case 'nueva_orden': {
         const orden = data as Orden;
         this.upsertOrden(orden);
+        void this.loadAnalitica();
         if (orden.origen === 'voz_ia') {
           this.playChime();
           this.pushToast(
@@ -172,6 +226,7 @@ export class PosStoreService {
       }
       case 'orden_actualizada': {
         this.upsertOrden(data as Orden);
+        void this.loadAnalitica();
         break;
       }
       case 'mesa_actualizada': {
@@ -197,14 +252,34 @@ export class PosStoreService {
         this.upsertReservacion(data as Reservacion);
         break;
       }
+      case 'producto_creado': {
+        const prod = data as Producto;
+        this.productos.update((list) => [...list.filter((p) => p.id !== prod.id), prod]);
+        break;
+      }
       case 'producto_actualizado': {
         const prod = data as Producto;
         this.productos.update((list) => list.map((p) => (p.id === prod.id ? prod : p)));
         break;
       }
+      case 'producto_eliminado': {
+        const id = Number(data?.id);
+        this.productos.update((list) => list.filter((p) => p.id !== id));
+        break;
+      }
+      case 'cupon_actualizado': {
+        void this.loadCupones();
+        break;
+      }
+      case 'corte_caja_creado': {
+        void this.loadCortesCaja();
+        void this.loadAuditoria();
+        break;
+      }
       case 'nueva_llamada': {
         const ll = data as RegistroLlamada;
         this.llamadas.update((list) => [ll, ...list.filter((x) => x.id !== ll.id)]);
+        void this.loadAnalitica();
         break;
       }
       case 'notificacion_enviada': {
@@ -291,6 +366,78 @@ export class PosStoreService {
     });
   }
 
+  // --- PIN Auth & Roles ---
+  async loginWithPin(pin: string): Promise<PinLoginResponse> {
+    const resp = await firstValueFrom(
+      this.http.post<PinLoginResponse>('/api/auth/pin', { pin })
+    );
+    this.currentEmpleado.set(resp.empleado);
+    this.currentPermisos.set(resp.permisos);
+    this.pinLockOpen.set(false);
+    try {
+      sessionStorage.setItem('restovoice_staff_session', JSON.stringify(resp));
+    } catch {
+      // ignore
+    }
+    this.ensureAllowedView(resp.permisos);
+    void this.loadAuditoria();
+    this.pushToast(
+      `Bienvenido, ${resp.empleado.nombre}`,
+      `Rol activo: ${this.formatRol(resp.empleado.rol)}`,
+      'success'
+    );
+    return resp;
+  }
+
+  lockScreen(): void {
+    this.pinLockOpen.set(true);
+  }
+
+  canAccessView(view: ActiveView): boolean {
+    const p = this.currentPermisos();
+    switch (view) {
+      case 'pos':
+        return p.puede_pos;
+      case 'kds':
+        return p.puede_kds;
+      case 'mesas':
+        return p.puede_mesas;
+      case 'llamadas':
+        return p.puede_llamadas;
+      case 'analitica':
+        return p.puede_analitica;
+      case 'menu':
+        return p.puede_menu;
+      case 'config':
+        return p.puede_config;
+    }
+  }
+
+  private ensureAllowedView(perms: PermisosRol): void {
+    if (this.canAccessView(this.activeView())) return;
+    const order: ActiveView[] = ['pos', 'kds', 'mesas', 'analitica', 'llamadas', 'menu', 'config'];
+    const firstAllowed = order.find((v) => {
+      if (v === 'pos') return perms.puede_pos;
+      if (v === 'kds') return perms.puede_kds;
+      if (v === 'mesas') return perms.puede_mesas;
+      if (v === 'analitica') return perms.puede_analitica;
+      if (v === 'llamadas') return perms.puede_llamadas;
+      if (v === 'menu') return perms.puede_menu;
+      return perms.puede_config;
+    });
+    if (firstAllowed) {
+      this.activeView.set(firstAllowed);
+    }
+  }
+
+  formatRol(rol?: string | null): string {
+    if (rol === 'admin') return 'Administrador';
+    if (rol === 'cajero') return 'Cajero';
+    if (rol === 'mesero') return 'Mesero';
+    if (rol === 'cocina') return 'Cocina (KDS)';
+    return rol || 'Personal';
+  }
+
   // --- API Loaders ---
   async loadProductos(): Promise<void> {
     const data = await firstValueFrom(this.http.get<Producto[]>('/api/productos'));
@@ -332,6 +479,211 @@ export class PosStoreService {
     this.antiTrollDataset.set(data);
   }
 
+  async loadCupones(): Promise<void> {
+    const data = await firstValueFrom(this.http.get<CuponDescuento[]>('/api/cupones'));
+    this.cupones.set(data);
+  }
+
+  async loadEmpleados(): Promise<void> {
+    const data = await firstValueFrom(this.http.get<Empleado[]>('/api/empleados'));
+    this.empleados.set(data);
+  }
+
+  async loadAnalitica(): Promise<void> {
+    const data = await firstValueFrom(this.http.get<AnaliticaResumen>('/api/analitica/resumen'));
+    this.analitica.set(data);
+  }
+
+  async loadCortesCaja(): Promise<void> {
+    const data = await firstValueFrom(this.http.get<CorteCaja[]>('/api/cortes-caja'));
+    this.cortesCaja.set(data);
+  }
+
+  async loadAuditoria(): Promise<void> {
+    const data = await firstValueFrom(this.http.get<RegistroAuditoria[]>('/api/auditoria'));
+    this.auditoria.set(data);
+  }
+
+  async loadMetricas(): Promise<void> {
+    const data = await firstValueFrom(this.http.get<MetricasTurno>('/api/metrics'));
+    this.metricas.set(data);
+  }
+
+  async loadAiToolsSchema(): Promise<void> {
+    const data = await firstValueFrom(this.http.get<Record<string, unknown>>('/api/ai/tools-schema'));
+    this.aiToolsSchema.set(data);
+  }
+
+  // --- Menú CRUD & Stock ---
+  async crearProducto(payload: {
+    nombre: string;
+    descripcion: string;
+    categoria: string;
+    precio: number;
+    disponible: boolean;
+    controlar_stock: boolean;
+    stock_disponible: number | null;
+    modificadores: ModificadorItem[];
+  }): Promise<Producto> {
+    const emp = this.currentEmpleado();
+    const created = await firstValueFrom(
+      this.http.post<Producto>('/api/productos', {
+        ...payload,
+        empleado_nombre: emp?.nombre,
+        empleado_rol: emp?.rol,
+      })
+    );
+    await Promise.all([this.loadProductos(), this.loadAuditoria()]);
+    this.pushToast('Platillo creado', `${created.nombre} agregado al menú y disponible para Voz IA.`, 'success');
+    return created;
+  }
+
+  async actualizarProducto(
+    id: number,
+    payload: Partial<{
+      nombre: string;
+      descripcion: string;
+      categoria: string;
+      precio: number;
+      disponible: boolean;
+      controlar_stock: boolean;
+      stock_disponible: number | null;
+      modificadores: ModificadorItem[];
+    }>
+  ): Promise<Producto> {
+    const emp = this.currentEmpleado();
+    const updated = await firstValueFrom(
+      this.http.put<Producto>(`/api/productos/${id}`, {
+        ...payload,
+        empleado_nombre: emp?.nombre,
+        empleado_rol: emp?.rol,
+      })
+    );
+    this.productos.update((list) => list.map((p) => (p.id === updated.id ? updated : p)));
+    void this.loadAuditoria();
+    this.pushToast('Platillo actualizado', `${updated.nombre} sincronizado en POS y Voz IA.`, 'success');
+    return updated;
+  }
+
+  async eliminarProducto(id: number): Promise<void> {
+    await firstValueFrom(this.http.delete(`/api/productos/${id}`));
+    this.productos.update((list) => list.filter((p) => p.id !== id));
+    void this.loadAuditoria();
+    this.pushToast('Platillo eliminado', 'El artículo fue retirado del catálogo.', 'warning');
+  }
+
+  async actualizarStockProducto(id: number, controlar_stock: boolean, stock_disponible: number): Promise<Producto> {
+    const emp = this.currentEmpleado();
+    const updated = await firstValueFrom(
+      this.http.patch<Producto>(`/api/productos/${id}/stock`, {
+        controlar_stock,
+        stock_disponible,
+        empleado_nombre: emp?.nombre,
+        empleado_rol: emp?.rol,
+      })
+    );
+    this.productos.update((list) => list.map((p) => (p.id === updated.id ? updated : p)));
+    return updated;
+  }
+
+  // --- Cupones & Empleados ---
+  async validarCupon(codigo: string, subtotal: number): Promise<ValidarCuponResponse> {
+    return firstValueFrom(
+      this.http.post<ValidarCuponResponse>('/api/cupones/validar', { codigo, subtotal })
+    );
+  }
+
+  async crearCupon(payload: {
+    codigo: string;
+    descripcion: string;
+    tipo: TipoDescuento;
+    valor: number;
+    monto_minimo: number;
+    usos_maximos?: number | null;
+  }): Promise<CuponDescuento> {
+    const created = await firstValueFrom(this.http.post<CuponDescuento>('/api/cupones', payload));
+    await this.loadCupones();
+    this.pushToast('Cupón creado', `Código ${created.codigo} listo para caja y llamadas IA.`, 'success');
+    return created;
+  }
+
+  async toggleCupon(cupon: CuponDescuento): Promise<void> {
+    await firstValueFrom(this.http.patch(`/api/cupones/${cupon.id}`, { activo: !cupon.activo }));
+    await this.loadCupones();
+  }
+
+  async eliminarCupon(cuponId: number): Promise<void> {
+    await firstValueFrom(this.http.delete(`/api/cupones/${cuponId}`));
+    await this.loadCupones();
+  }
+
+  async crearEmpleado(payload: { nombre: string; rol: RolEmpleado; pin: string }): Promise<Empleado> {
+    const created = await firstValueFrom(this.http.post<Empleado>('/api/empleados', payload));
+    await this.loadEmpleados();
+    this.pushToast('Empleado agregado', `${created.nombre} (${this.formatRol(created.rol)})`, 'success');
+    return created;
+  }
+
+  async toggleEmpleado(emp: Empleado): Promise<void> {
+    await firstValueFrom(this.http.patch(`/api/empleados/${emp.id}`, { activo: !emp.activo }));
+    await this.loadEmpleados();
+  }
+
+  async eliminarEmpleado(empId: number): Promise<void> {
+    await firstValueFrom(this.http.delete(`/api/empleados/${empId}`));
+    await this.loadEmpleados();
+  }
+
+  // --- Corte de Caja ---
+  async generarCorteCaja(notas?: string): Promise<CorteCaja> {
+    const emp = this.currentEmpleado();
+    const created = await firstValueFrom(
+      this.http.post<CorteCaja>('/api/cortes-caja', {
+        empleado_nombre: emp?.nombre || 'Encargado',
+        empleado_rol: emp?.rol || 'admin',
+        notas: notas?.trim() || null,
+      })
+    );
+    await Promise.all([this.loadCortesCaja(), this.loadAuditoria()]);
+    this.pushToast(
+      `Corte ${created.folio_corte} registrado`,
+      `Ventas: $${created.total_ventas.toFixed(2)} MXN · Propinas: $${created.total_propinas.toFixed(2)}`,
+      'success'
+    );
+    return created;
+  }
+
+  // --- Recordatorios de Reservación ---
+  async ejecutarRecordatoriosReservaciones(): Promise<{ enviados: number }> {
+    const resp = await firstValueFrom(
+      this.http.post<{ ok: boolean; enviados: number }>('/api/reservaciones/enviar-recordatorios', {})
+    );
+    await Promise.all([this.loadReservaciones(), this.loadNotificaciones()]);
+    this.pushToast(
+      'Revisión de recordatorios completada',
+      resp.enviados > 0
+        ? `Se enviaron ${resp.enviados} recordatorio(s) SMS para citas próximas (≤1h).`
+        : 'No hay reservaciones confirmadas pendientes dentro de la próxima hora.',
+      resp.enviados > 0 ? 'success' : 'warning'
+    );
+    return resp;
+  }
+
+  async enviarRecordatorioIndividual(resId: number): Promise<Reservacion> {
+    const updated = await firstValueFrom(
+      this.http.post<Reservacion>(`/api/reservaciones/${resId}/recordatorio`, {})
+    );
+    this.upsertReservacion(updated);
+    await this.loadNotificaciones();
+    this.pushToast(
+      'Recordatorio SMS enviado',
+      `Se notificó a ${updated.cliente_nombre} para su Mesa ${updated.mesa_numero ?? 'asignada'}.`,
+      'success'
+    );
+    return updated;
+  }
+
+  // --- Anti-troll ---
   async reportarNombreTroll(payload: {
     nombre: string;
     motivo?: string;
@@ -361,25 +713,15 @@ export class PosStoreService {
     this.pushToast('Reporte eliminado', 'El nombre fue retirado de la lista de reportes.', 'success');
   }
 
-  async loadMetricas(): Promise<void> {
-    const data = await firstValueFrom(this.http.get<MetricasTurno>('/api/metrics'));
-    this.metricas.set(data);
-  }
-
-  async loadAiToolsSchema(): Promise<void> {
-    const data = await firstValueFrom(this.http.get<Record<string, unknown>>('/api/ai/tools-schema'));
-    this.aiToolsSchema.set(data);
-  }
-
-  // --- Configuración FAQ ---
+  // --- Configuración FAQ & Upsell ---
   async updateConfiguracion(payload: Omit<ConfiguracionRestaurante, 'id' | 'updated_at'>): Promise<ConfiguracionRestaurante> {
     const updated = await firstValueFrom(
       this.http.put<ConfiguracionRestaurante>('/api/configuracion', payload)
     );
     this.configuracion.set(updated);
     this.pushToast(
-      'Base de conocimiento actualizada',
-      'RestoVoice AI ya responde dudas frecuentes con los nuevos datos en vivo.',
+      'Configuración y Upsell actualizados',
+      'RestoVoice AI ya usa los nuevos horarios, datos y sugerencias del día en vivo.',
       'success'
     );
     return updated;
@@ -414,16 +756,28 @@ export class PosStoreService {
     metodo_pago: MetodoPago;
     iva_incluido: boolean;
     pagada: boolean;
-    items: Array<{ producto_id: number; cantidad: number; notas: string | null }>;
+    propina?: number;
+    codigo_cupon?: string | null;
+    items: Array<{ producto_id: number; cantidad: number; notas: string | null; modificadores?: ModificadorItem[] }>;
   }): Promise<Orden> {
+    const emp = this.currentEmpleado();
     const orden = await firstValueFrom(
       this.http.post<Orden>('/api/ordenes', {
         ...payload,
         origen: 'pos_manual',
+        empleado_nombre: emp?.nombre || null,
+        empleado_rol: emp?.rol || null,
       })
     );
     this.upsertOrden(orden);
-    await Promise.all([this.loadMesas(), this.loadMetricas()]);
+    await Promise.all([
+      this.loadMesas(),
+      this.loadProductos(),
+      this.loadMetricas(),
+      this.loadAnalitica(),
+      this.loadAuditoria(),
+      this.loadNotificaciones(),
+    ]);
     this.pushToast(
       payload.pagada ? `Ticket ${orden.folio} cobrado` : `Comanda ${orden.folio} enviada a cocina`,
       `${orden.cliente_nombre} · Total $${orden.total.toFixed(2)} MXN`,
@@ -436,35 +790,51 @@ export class PosStoreService {
   async avanzarEstadoOrden(
     ordenId: number,
     estado: EstadoOrden,
-    opts?: { motivo_cancelacion?: string; reportar_nombre_troll?: boolean }
+    opts?: { motivo_cancelacion?: string; reportar_nombre_troll?: boolean; pin_autorizacion?: string }
   ): Promise<Orden> {
+    const emp = this.currentEmpleado();
     const updated = await firstValueFrom(
       this.http.patch<Orden>(`/api/ordenes/${ordenId}/estado`, {
         estado,
         motivo_cancelacion: opts?.motivo_cancelacion ?? null,
         reportar_nombre_troll: opts?.reportar_nombre_troll ?? false,
+        empleado_nombre: emp?.nombre ?? null,
+        empleado_rol: emp?.rol ?? null,
+        pin_autorizacion: opts?.pin_autorizacion ?? null,
       })
     );
     this.upsertOrden(updated);
     await Promise.all([
       this.loadMetricas(),
       this.loadMesas(),
+      this.loadProductos(),
       this.loadNotificaciones(),
+      this.loadAnalitica(),
+      this.loadAuditoria(),
       opts?.reportar_nombre_troll ? this.loadAntiTrollDataset() : Promise.resolve(),
     ]);
     return updated;
   }
 
-  async cobrarOrden(ordenId: number, metodo_pago: MetodoPago, monto_recibido?: number): Promise<Orden> {
+  async cobrarOrden(
+    ordenId: number,
+    metodo_pago: MetodoPago,
+    opts?: { monto_recibido?: number; propina?: number; codigo_cupon?: string | null }
+  ): Promise<Orden> {
+    const emp = this.currentEmpleado();
     const updated = await firstValueFrom(
       this.http.post<Orden>(`/api/ordenes/${ordenId}/cobrar`, {
         metodo_pago,
-        monto_recibido: monto_recibido ?? null,
+        monto_recibido: opts?.monto_recibido ?? null,
+        propina: opts?.propina ?? null,
+        codigo_cupon: opts?.codigo_cupon ?? null,
         cerrar_mesa: true,
+        empleado_nombre: emp?.nombre ?? null,
+        empleado_rol: emp?.rol ?? null,
       })
     );
     this.upsertOrden(updated);
-    await Promise.all([this.loadMesas(), this.loadMetricas()]);
+    await Promise.all([this.loadMesas(), this.loadMetricas(), this.loadAnalitica(), this.loadAuditoria()]);
     this.pushToast(
       `Cuenta ${updated.folio} liquidada`,
       `Cobro por $${updated.total.toFixed(2)} MXN (${metodo_pago}).`,
@@ -520,7 +890,7 @@ export class PosStoreService {
     );
     this.upsertReservacion(updated);
     await Promise.all([this.loadMesas(), this.loadMetricas(), this.loadNotificaciones()]);
-    this.pushToast('Reservación cancelada', `Se liberó la reserva de ${updated.cliente_nombre} y se notificó por WhatsApp.`, 'warning');
+    this.pushToast('Reservación cancelada', `Se liberó la reserva de ${updated.cliente_nombre} y se notificó por SMS.`, 'warning');
   }
 
   async simularLlamadaIA(prompt: string, telefono: string, escenario?: string): Promise<SimularLlamadaResponse> {
@@ -533,16 +903,18 @@ export class PosStoreService {
     );
     await Promise.all([
       this.loadOrdenes(),
+      this.loadProductos(),
       this.loadMesas(),
       this.loadReservaciones(),
       this.loadLlamadas(),
       this.loadNotificaciones(),
+      this.loadAnalitica(),
       this.loadMetricas(),
     ]);
     return resp;
   }
 
-  // --- Navegación contextual ---
+  // --- Navegación contextual y Modales ---
   openPosForTable(mesaId: number, clienteNombre?: string, telefono?: string): void {
     this.posPrefill.set({ mesaId, clienteNombre, telefono });
     this.activeView.set('pos');
@@ -554,6 +926,18 @@ export class PosStoreService {
 
   dismissTransferAlert(): void {
     this.alertaTransferenciaActiva.set(null);
+  }
+
+  openThermalTicket(orden: Orden): void {
+    this.thermalTicketOrder.set(orden);
+  }
+
+  openSplitBill(orden: Orden): void {
+    this.splitBillOrder.set(orden);
+  }
+
+  openTrackingInNewTab(folio: string): void {
+    window.open(`/seguimiento/${encodeURIComponent(folio)}`, '_blank');
   }
 
   navigateToReference(refId?: string | null): void {

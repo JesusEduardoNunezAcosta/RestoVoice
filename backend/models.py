@@ -66,6 +66,18 @@ class OrigenOrden(str, enum.Enum):
     pos_manual = "pos_manual"
 
 
+class RolEmpleado(str, enum.Enum):
+    admin = "admin"
+    cajero = "cajero"
+    mesero = "mesero"
+    cocina = "cocina"
+
+
+class TipoDescuento(str, enum.Enum):
+    porcentaje = "porcentaje"
+    monto_fijo = "monto_fijo"
+
+
 class ConfiguracionRestaurante(Base):
     __tablename__ = "configuracion_restaurante"
 
@@ -77,7 +89,45 @@ class ConfiguracionRestaurante(Base):
     telefono_recepcion: Mapped[str] = mapped_column(String(30), nullable=False)
     metodos_pago_aceptados: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
     servicios_disponibles: Mapped[dict[str, bool]] = mapped_column(JSON, nullable=False, default=dict)
+    sugerencias_upsell: Mapped[List[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    public_base_url: Mapped[str] = mapped_column(
+        String(255), nullable=False, default="https://restovoice-ai-pos.onrender.com"
+    )
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+
+class Empleado(Base):
+    __tablename__ = "empleados"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    nombre: Mapped[str] = mapped_column(String(100), nullable=False)
+    rol: Mapped[RolEmpleado] = mapped_column(
+        SAEnum(RolEmpleado, native_enum=False),
+        nullable=False,
+        default=RolEmpleado.mesero,
+    )
+    pin: Mapped[str] = mapped_column(String(8), unique=True, nullable=False, index=True)
+    activo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class CuponDescuento(Base):
+    __tablename__ = "cupones_descuento"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    codigo: Mapped[str] = mapped_column(String(40), unique=True, nullable=False, index=True)
+    descripcion: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+    tipo: Mapped[TipoDescuento] = mapped_column(
+        SAEnum(TipoDescuento, native_enum=False),
+        nullable=False,
+        default=TipoDescuento.porcentaje,
+    )
+    valor: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    monto_minimo: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
+    activo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    usos_actuales: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    usos_maximos: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
 class Mesa(Base):
@@ -106,6 +156,9 @@ class Producto(Base):
     categoria: Mapped[str] = mapped_column(String(60), nullable=False, index=True)
     precio: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     disponible: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    controlar_stock: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    stock_disponible: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    modificadores: Mapped[List[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
 
     detalles: Mapped[List["DetalleOrden"]] = relationship("DetalleOrden", back_populates="producto")
 
@@ -131,6 +184,8 @@ class Reservacion(Base):
     )
     notas: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     whatsapp_enviado: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    recordatorio_enviado: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    recordatorio_enviado_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
     mesa: Mapped[Optional["Mesa"]] = relationship("Mesa", back_populates="reservaciones")
@@ -156,7 +211,10 @@ class Orden(Base):
         default=MetodoPago.pendiente,
     )
     subtotal: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
+    descuento: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
+    codigo_cupon: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
     impuestos: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
+    propina: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
     total: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
     iva_incluido: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     estado: Mapped[EstadoOrden] = mapped_column(
@@ -171,6 +229,10 @@ class Orden(Base):
         default=OrigenOrden.pos_manual,
     )
     whatsapp_enviado: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    empleado_nombre: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    empleado_rol: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    cancelado_por: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    motivo_cancelacion: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
     mesa: Mapped[Optional["Mesa"]] = relationship("Mesa", back_populates="ordenes")
@@ -190,6 +252,7 @@ class DetalleOrden(Base):
     cantidad: Mapped[int] = mapped_column(Integer, nullable=False)
     precio_unitario: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     notas: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    modificadores: Mapped[List[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
     subtotal: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
 
     orden: Mapped["Orden"] = relationship("Orden", back_populates="detalles")
@@ -216,12 +279,12 @@ class NotificacionEnviada(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     telefono_destino: Mapped[str] = mapped_column(String(30), nullable=False, index=True)
-    canal: Mapped[str] = mapped_column(String(20), nullable=False, default="whatsapp")  # whatsapp | sms
-    evento: Mapped[str] = mapped_column(String(50), nullable=False)  # reservacion_confirmada | reservacion_cancelada | orden_creada
+    canal: Mapped[str] = mapped_column(String(20), nullable=False, default="whatsapp")
+    evento: Mapped[str] = mapped_column(String(50), nullable=False)
     referencia_id: Mapped[Optional[str]] = mapped_column(String(60), nullable=True, index=True)
     mensaje: Mapped[str] = mapped_column(Text, nullable=False)
-    modo: Mapped[str] = mapped_column(String(20), nullable=False, default="simulacion")  # twilio_live | simulacion
-    estado: Mapped[str] = mapped_column(String(20), nullable=False, default="simulado")  # enviado | simulado | error
+    modo: Mapped[str] = mapped_column(String(20), nullable=False, default="simulacion")
+    estado: Mapped[str] = mapped_column(String(20), nullable=False, default="simulado")
     provider_sid: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
@@ -236,4 +299,38 @@ class ReporteNombreTroll(Base):
     folio_orden: Mapped[Optional[str]] = mapped_column(String(24), nullable=True)
     motivo: Mapped[str] = mapped_column(String(200), nullable=False, default="Nombre falso / albur")
     veces_rechazado: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class CorteCaja(Base):
+    __tablename__ = "cortes_caja"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    folio_corte: Mapped[str] = mapped_column(String(24), unique=True, nullable=False, index=True)
+    empleado_nombre: Mapped[str] = mapped_column(String(100), nullable=False)
+    empleado_rol: Mapped[str] = mapped_column(String(30), nullable=False, default="admin")
+    total_ventas: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
+    total_propinas: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
+    total_descuentos: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
+    total_efectivo: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
+    total_tarjeta: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
+    total_transferencia: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
+    ordenes_pagadas: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    ordenes_canceladas: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    ordenes_ia: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    ordenes_pos: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    notas: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class RegistroAuditoria(Base):
+    __tablename__ = "registros_auditoria"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    empleado_nombre: Mapped[str] = mapped_column(String(100), nullable=False)
+    empleado_rol: Mapped[str] = mapped_column(String(30), nullable=False)
+    accion: Mapped[str] = mapped_column(String(80), nullable=False)
+    entidad: Mapped[str] = mapped_column(String(50), nullable=False)
+    referencia_id: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
+    detalle: Mapped[str] = mapped_column(String(300), nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)

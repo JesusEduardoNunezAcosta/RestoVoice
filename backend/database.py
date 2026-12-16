@@ -2,7 +2,7 @@ import os
 from typing import Generator
 
 from dotenv import load_dotenv
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 load_dotenv()
@@ -43,7 +43,54 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
+def _apply_safe_migrations() -> None:
+    """Agrega columnas nuevas de forma idempotente en instalaciones SQLite / PostgreSQL existentes."""
+    is_pg = DATABASE_URL.startswith("postgresql")
+    json_type = "JSONB" if is_pg else "JSON"
+    bool_false = "FALSE" if is_pg else "0"
+
+    migrations: dict[str, list[tuple[str, str]]] = {
+        "configuracion_restaurante": [
+            ("sugerencias_upsell", f"{json_type} NOT NULL DEFAULT '[]'"),
+            ("public_base_url", "VARCHAR(255) NOT NULL DEFAULT 'https://restovoice-ai-pos.onrender.com'"),
+        ],
+        "productos": [
+            ("controlar_stock", f"BOOLEAN NOT NULL DEFAULT {bool_false}"),
+            ("stock_disponible", "INTEGER NULL"),
+            ("modificadores", f"{json_type} NOT NULL DEFAULT '[]'"),
+        ],
+        "reservaciones": [
+            ("recordatorio_enviado", f"BOOLEAN NOT NULL DEFAULT {bool_false}"),
+            ("recordatorio_enviado_at", "TIMESTAMP NULL"),
+        ],
+        "ordenes": [
+            ("descuento", "NUMERIC(10, 2) NOT NULL DEFAULT 0.00"),
+            ("codigo_cupon", "VARCHAR(40) NULL"),
+            ("propina", "NUMERIC(10, 2) NOT NULL DEFAULT 0.00"),
+            ("empleado_nombre", "VARCHAR(100) NULL"),
+            ("empleado_rol", "VARCHAR(30) NULL"),
+            ("cancelado_por", "VARCHAR(100) NULL"),
+            ("motivo_cancelacion", "VARCHAR(255) NULL"),
+        ],
+        "detalles_orden": [
+            ("modificadores", f"{json_type} NOT NULL DEFAULT '[]'"),
+        ],
+    }
+
+    inspector = inspect(engine)
+    existing_tables = set(inspector.get_table_names())
+    with engine.begin() as conn:
+        for table_name, cols in migrations.items():
+            if table_name not in existing_tables:
+                continue
+            existing_cols = {c["name"] for c in inspector.get_columns(table_name)}
+            for col_name, col_def in cols:
+                if col_name not in existing_cols:
+                    conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}"))
+
+
 def init_db() -> None:
     import models  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
+    _apply_safe_migrations()
